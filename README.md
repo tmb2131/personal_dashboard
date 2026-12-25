@@ -71,6 +71,8 @@ npm run dev              # starts on http://localhost:3000
 
 Sign in with Google, then click **"Run sync now"** on the empty-state screen (or `curl -X POST http://localhost:3000/api/sync/run` from the terminal — but you must be signed in for it to work, so the button is easier).
 
+`npm test` needs none of these credentials. The sync tests run the real webhook routes and server actions against an in-memory Todoist and Notion (`src/test/`) and a throwaway Postgres.
+
 ### 4. Deploy to Vercel
 
 ```bash
@@ -184,6 +186,7 @@ src/
       todoist-projects.ts    — shared project-tree reading (which ids are Recurring)
     dashboard-data.ts        — server-side data composition for the page
     utils.ts                 — cn(), date helpers
+  test/                      — in-memory Todoist and Notion for the sync tests
   proxy.ts                   — auth gate (was middleware.ts; renamed for Next 16)
 desktop/
   main.js                    — Electron shell around the deployed app

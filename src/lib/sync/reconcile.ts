@@ -57,8 +57,6 @@ export type RefreshSummary = {
   todoistError: string | null;
   /** Todoist-side changes the pull observed and mirrored into Notion. */
   mirroredFromTodoist: number;
-  /** Recurring links repointed at the next open instance. */
-  recurringRepaired: number;
 };
 
 export type ReconcileSummary = {
@@ -85,9 +83,9 @@ export type ReconcileSummary = {
 export async function reconcileAllLinks(): Promise<ReconcileSummary> {
   const refresh = await refreshBothSources();
 
-  // Adoption first, and it is cheap — no API calls, just `task_links` rows for
-  // pairs that already exist in both apps. Doing it here means the drift scan
-  // repairs them in the same run and neither create pass duplicates them.
+  // Adoption first: it links and merges pairs that already exist in both apps,
+  // so that neither create pass duplicates them. A merge that failed is tried
+  // once more by the drift scan.
   const adopted = await adoptExactTitleMatches();
 
   // Then drift: repairing pairs that already exist shouldn't have to share the
@@ -128,9 +126,8 @@ export async function reconcileAllLinks(): Promise<ReconcileSummary> {
  * way `/api/sync/run` does, and it is not optional here. `syncTodoist` reports
  * a change exactly once — the upsert's `RETURNING` is what names the changed
  * rows, so the next pull sees nothing to report. Dropping the result would
- * therefore *consume* a completed recurring task's signal: the drift scan finds
- * the old id gone from Todoist and counts a missing row, and the link is never
- * repointed at the new instance.
+ * leave those changes to the drift scan, which has to guess from timestamps
+ * which side moved.
  */
 async function refreshBothSources(): Promise<RefreshSummary> {
   const [notion, todoist] = await Promise.allSettled([syncNotion(), syncTodoist()]);
@@ -139,13 +136,11 @@ async function refreshBothSources(): Promise<RefreshSummary> {
     notionError: notion.status === "rejected" ? errorMessage(notion.reason) : null,
     todoistError: todoist.status === "rejected" ? errorMessage(todoist.reason) : null,
     mirroredFromTodoist: 0,
-    recurringRepaired: 0,
   };
 
   if (todoist.status === "fulfilled") {
     const applied = await reconcileTodoistSyncResult(todoist.value, "reconcile-refresh");
     refresh.mirroredFromTodoist = applied.mirrored;
-    refresh.recurringRepaired = applied.repaired;
   }
 
   if (refresh.notionError || refresh.todoistError) {
@@ -218,7 +213,16 @@ async function scanTaskLinks(): Promise<DriftSummary> {
       }
 
       // Stale pending marker: an in-flight write that never cleaned up. Clear it and proceed.
-      if (link.pendingOrigin != null && link.lastSyncAt.getTime() < now - STALE_PENDING_MS) {
+      //
+      // Not when it says "todoist". Then a tick on a repeating task has reached
+      // Todoist but its page hasn't moved on yet, and without the marker the page's
+      // old Done would complete the next occurrence too. The refresh has just
+      // retried those (`catchUpPagesLeftOnDone`).
+      if (
+        link.pendingOrigin != null &&
+        link.pendingOrigin !== "todoist" &&
+        link.lastSyncAt.getTime() < now - STALE_PENDING_MS
+      ) {
         await db
           .update(schema.taskLinks)
           .set({ pendingOrigin: null })

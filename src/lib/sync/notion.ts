@@ -1,7 +1,11 @@
 import { Client } from "@notionhq/client";
 import { db, schema } from "@/lib/db";
 import { eq, inArray, sql } from "drizzle-orm";
-import { parseDateOnlyLocalStrict, parseDateTimeLocal } from "@/lib/date-utils";
+import {
+  formatDateOnlyLocal,
+  parseDateOnlyLocalStrict,
+  parseDateTimeLocal,
+} from "@/lib/date-utils";
 import { todoistDueHasTime, type TodoistDueLike } from "@/lib/todoist-due";
 import { logAudit } from "@/lib/sync/audit";
 import { isNotionObjectNotFound, selectVanishedTodoPageIds } from "@/lib/sync/link-sync-rules";
@@ -463,17 +467,18 @@ export async function updateNotionFocus(pageId: string, focus: "Yes" | "No") {
   });
 }
 
+/**
+ * Writing `Date` replaces the whole property, so a page that holds a range loses
+ * its end unless `dateEnd` says where that goes (see `rangeEndAfterMove`).
+ */
 export async function updateNotionTaskDate(
   pageId: string,
-  date: { dueDate: string; dueTime?: string | null } | null,
+  date: { dueDate: string; dueTime?: string | null; dateEnd?: Date | null } | null,
 ) {
   let dateProp: { start: string; end?: string } | null = null;
   if (date) {
-    const parsed = date.dueTime
-      ? parseDateTimeLocal(date.dueDate, date.dueTime)
-      : parseDateOnlyInput(date.dueDate);
-    if (!parsed || Number.isNaN(parsed.getTime())) throw new Error("Invalid date");
-    dateProp = formatNotionDateProp(parsed, Boolean(date.dueTime));
+    const parsed = parseDueInput(date.dueDate, date.dueTime);
+    dateProp = formatNotionDateProp(parsed, Boolean(date.dueTime), date.dateEnd);
   }
 
   await client().pages.update({
@@ -519,8 +524,8 @@ export async function trashNotionPage(pageId: string) {
 export type NotionTodoFieldUpdate = {
   title?: string;
   status?: NotionPage["status"];
-  /** Pass `null` to clear the date. */
-  date?: { value: Date; isDatetime: boolean } | null;
+  /** Pass `null` to clear the date. Leaving `end` out ends a range, like in `updateNotionTaskDate`. */
+  date?: { value: Date; isDatetime: boolean; end?: Date | null } | null;
   /** Pass `null` to clear the priority select. */
   priority?: NotionPage["priority"] | null;
   /** The project's one-line status / next action. Pass `null` or "" to clear. */
@@ -548,7 +553,9 @@ export async function updateNotionTodoFields(
   }
   if (fields.date !== undefined) {
     properties.Date = {
-      date: fields.date ? formatNotionDateProp(fields.date.value, fields.date.isDatetime) : null,
+      date: fields.date
+        ? formatNotionDateProp(fields.date.value, fields.date.isDatetime, fields.date.end)
+        : null,
     };
   }
   if (fields.priority !== undefined) {
@@ -637,6 +644,12 @@ function parseDateOnlyInput(input: string): Date {
   return parseDateOnlyLocalStrict(input);
 }
 
+function parseDueInput(dueDate: string, dueTime?: string | null): Date {
+  const parsed = dueTime ? parseDateTimeLocal(dueDate, dueTime) : parseDateOnlyInput(dueDate);
+  if (!parsed || Number.isNaN(parsed.getTime())) throw new Error("Invalid date");
+  return parsed;
+}
+
 type DataSourceObjectResponse = {
   properties: Record<string, { type?: string; [k: string]: unknown }>;
 };
@@ -646,18 +659,9 @@ function formatNotionDateProp(
   isDatetime: boolean,
   end?: Date | null,
 ): { start: string; end?: string } {
-  if (isDatetime) return { start: d.toISOString() };
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  const start = `${y}-${m}-${day}`;
-  if (end != null) {
-    const ey = end.getFullYear();
-    const em = String(end.getMonth() + 1).padStart(2, "0");
-    const eday = String(end.getDate()).padStart(2, "0");
-    return { start, end: `${ey}-${em}-${eday}` };
-  }
-  return { start };
+  // Notion wants both ends of a range in the same shape: two days or two times.
+  const format = (value: Date) => (isDatetime ? value.toISOString() : formatDateOnlyLocal(value));
+  return end ? { start: format(d), end: format(end) } : { start: format(d) };
 }
 
 function formatRichTextProp(text: string | null): { rich_text: { type: "text"; text: { content: string } }[] } {
@@ -712,6 +716,8 @@ export async function createNotionProjectSubtask(input: {
   notionParentPageId: string;
   title: string;
   dueDate: string | null;
+  /** Local `HH:mm`; a due date without one is a whole day. */
+  dueTime?: string | null;
   description?: string | null;
   priority?: NotionPage["priority"] | null;
 }): Promise<{ pageId: string }> {
@@ -730,8 +736,8 @@ export async function createNotionProjectSubtask(input: {
   };
 
   if (input.dueDate) {
-    const due = parseDateOnlyInput(input.dueDate);
-    properties.Date = { date: formatNotionDateProp(due, false) };
+    const due = parseDueInput(input.dueDate, input.dueTime);
+    properties.Date = { date: formatNotionDateProp(due, Boolean(input.dueTime)) };
   }
   if (input.description?.trim()) {
     properties.Notes = formatRichTextProp(input.description);
@@ -745,10 +751,14 @@ export async function createNotionProjectSubtask(input: {
   return { pageId };
 }
 
+/**
+ * Rename a sub-task and, when `description` is given, rewrite its notes. The date
+ * is not this function's business: `updateNotionTaskDate` writes that one, and
+ * only when somebody actually changed it.
+ */
 export async function updateNotionProjectSubtask(input: {
   notionPageId: string;
   title: string;
-  dueDate: string | null;
   description?: string | null;
 }) {
   if (!process.env.NOTION_TOKEN) throw new Error("NOTION_TOKEN missing");
@@ -760,11 +770,10 @@ export async function updateNotionProjectSubtask(input: {
     [titleKey]: {
       title: [{ type: "text" as const, text: { content: title } }],
     },
-    Date: input.dueDate
-      ? { date: formatNotionDateProp(parseDateOnlyInput(input.dueDate), false) }
-      : { date: null },
-    Notes: formatRichTextProp(input.description ?? null),
   };
+  if (input.description !== undefined) {
+    properties.Notes = formatRichTextProp(input.description);
+  }
 
   await client().pages.update({
     page_id: input.notionPageId,

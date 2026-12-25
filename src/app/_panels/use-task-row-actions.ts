@@ -51,12 +51,31 @@ export function useTaskRowActions(t: Subtask) {
     }
   };
 
+  const clearMoveMessage = () => {
+    clearMoveTimer();
+    setMoveMessage(null);
+  };
+
+  const showMoveMessage = (message: string) => {
+    clearMoveTimer();
+    setMoveMessage(message);
+    moveTimerRef.current = window.setTimeout(() => {
+      setMoveMessage(null);
+      moveTimerRef.current = null;
+    }, MOVE_FEEDBACK_MS);
+  };
+
   const toggleDone = () => {
-    if (!canToggle) return;
+    // `pending` too: the keyboard shortcut doesn't go through the disabled
+    // checkbox, and a second tick on a repeating task would skip an occurrence.
+    if (!canToggle || pending) return;
     const next = !done;
     setDone(next);
     setToggleError(null);
     clearUndoTimer();
+    // A tick doesn't finish a repeating task, it moves it on. Say so now: the row
+    // usually leaves this list as soon as the tick has been saved.
+    if (next && t.dueIsRecurring) showMoveMessage("Moved to its next date");
     startTransition(async () => {
       const result = await toggleTaskDoneAction({
         notionPageId: t.notionPageId,
@@ -65,9 +84,20 @@ export function useTaskRowActions(t: Subtask) {
       });
       if (!result.ok) {
         setDone(!next);
+        clearMoveMessage();
         setToggleError(result.error);
         return;
       }
+      if (result.rolledForward) {
+        // Open again, on its next date. Untick it together with the refresh, or
+        // the old date flashes back first.
+        startTransition(() => {
+          setDone(false);
+          router.refresh();
+        });
+        return;
+      }
+      clearMoveMessage();
       if (next) {
         setShowUndo(true);
         undoTimerRef.current = window.setTimeout(() => {
@@ -108,12 +138,7 @@ export function useTaskRowActions(t: Subtask) {
     const iso = formatDateOnlyLocal(target);
     setMoveError(null);
     setToggleError(null);
-    setMoveMessage(`Moved to ${label}`);
-    clearMoveTimer();
-    moveTimerRef.current = window.setTimeout(() => {
-      setMoveMessage(null);
-      moveTimerRef.current = null;
-    }, MOVE_FEEDBACK_MS);
+    showMoveMessage(`Moved to ${label}`);
     startTransition(async () => {
       const result = await setTodoistTaskDueAction({
         todoistTaskId: t.todoistTaskId,
@@ -125,8 +150,7 @@ export function useTaskRowActions(t: Subtask) {
       });
       if (!result.ok) {
         setMoveError(result.error);
-        setMoveMessage(null);
-        clearMoveTimer();
+        clearMoveMessage();
         return;
       }
       router.refresh();

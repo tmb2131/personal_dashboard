@@ -9,6 +9,7 @@ import {
   type TodoistDueLike,
 } from "@/lib/todoist-due";
 import { getNotionDataVersion } from "@/lib/sync/data-version";
+import { pairFieldsFromNotion, pairFieldsFromTodoist, pickPairDate } from "@/lib/sync/mappings";
 import {
   collectRecurringProjectIds,
   normalizeProjectName,
@@ -389,7 +390,11 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
       : p.categoryId
         ? categoryById.get(p.categoryId)
         : undefined;
-    const date = p.dateStart ?? (matched ? todoistDueDate(matched) : null);
+    const due = pickPairDate(
+      pairFieldsFromNotion(p).date,
+      matched ? pairFieldsFromTodoist(matched).date : null,
+    );
+    const date = due?.value ?? null;
     return {
       key: `n:${p.id}`,
       title: p.title,
@@ -397,7 +402,7 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
       status: p.status,
       done: p.status === "Done" || Boolean(matched?.checked),
       date,
-      dateHasTime: Boolean(p.dateIsDatetime || (matched && todoistDueHasTime(matched))),
+      dateHasTime: due?.isDatetime ?? false,
       priority: p.priority ?? null,
       source: matched ? "both" : "notion",
       notionPageId: p.id,

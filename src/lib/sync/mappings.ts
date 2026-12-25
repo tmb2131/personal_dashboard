@@ -3,6 +3,8 @@
 
 import type { InferSelectModel } from "drizzle-orm";
 import type { schema } from "@/lib/db";
+import { formatDateOnlyLocal } from "@/lib/date-utils";
+import { todoistDueHasTime, type TodoistDueLike } from "@/lib/todoist-due";
 
 export type NotionPage = InferSelectModel<typeof schema.notionPages>;
 export type TodoistTask = InferSelectModel<typeof schema.todoistTasks>;
@@ -52,8 +54,62 @@ export function notionStatusFromTodoist(t: TodoistTask): NotionPage["status"] {
   return t.labels.includes(IN_PROGRESS_LABEL) ? "In progress" : "Not started";
 }
 
-export function todoistCheckedFromNotion(p: NotionPage): boolean {
+export function todoistCheckedFromNotion(p: Pick<NotionPage, "status">): boolean {
   return p.status === "Done";
+}
+
+/**
+ * Whether a cached Todoist task is due at a time rather than on a day.
+ *
+ * Only `raw.due` can answer that. `dueString` holds what the user typed ("every
+ * day 7pm"), so it says nothing reliable about the shape of the date.
+ */
+export function todoistDueIsDatetime(t: Pick<TodoistTask, "dueDate" | "raw">): boolean {
+  if (!t.dueDate) return false;
+  const raw = t.raw as { due?: TodoistDueLike } | null;
+  return todoistDueHasTime(raw?.due);
+}
+
+/** The fields a linked pair keeps in step, in Notion's terms, read from either side. */
+export type PairFields = {
+  title: string;
+  status: NotionPage["status"];
+  date: { value: Date; isDatetime: boolean } | null;
+  priority: NotionPage["priority"];
+};
+
+export function pairFieldsFromNotion(p: Omit<NotionPage, "raw">): PairFields {
+  return {
+    title: p.title,
+    status: p.status,
+    date: p.dateStart ? { value: p.dateStart, isDatetime: p.dateIsDatetime } : null,
+    priority: p.priority,
+  };
+}
+
+export function pairFieldsFromTodoist(t: TodoistTask): PairFields {
+  return {
+    title: t.content,
+    status: notionStatusFromTodoist(t),
+    date: t.dueDate ? { value: t.dueDate, isDatetime: todoistDueIsDatetime(t) } : null,
+    priority: PRIORITY_TODOIST_TO_NOTION[t.priority] ?? null,
+  };
+}
+
+/**
+ * Which date to go by when the two sides of a pair have one each. That is
+ * `preferred`, unless the other one means the same day and also knows the time.
+ */
+export function pickPairDate(
+  preferred: PairFields["date"],
+  other: PairFields["date"],
+): PairFields["date"] {
+  if (!preferred || !other) return preferred ?? other;
+  const addsTime =
+    other.isDatetime &&
+    !preferred.isDatetime &&
+    formatDateOnlyLocal(other.value) === formatDateOnlyLocal(preferred.value);
+  return addsTime ? other : preferred;
 }
 
 export function syncHash(args: {

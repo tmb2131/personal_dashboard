@@ -8,13 +8,19 @@ import {
   formatDateOnlyLocal,
   parseDateOnlyLocalStrict,
   parseDateTimeLocal,
+  rangeEndAfterMove,
 } from "@/lib/date-utils";
 import { db, schema } from "@/lib/db";
 import { extractPriority, extractProject, toTodoistApiPriority } from "@/lib/quick-add";
-import { isTravelEventsCategory } from "@/lib/utils";
-import { todoistRecurrenceDateArg } from "@/lib/todoist-due";
+import { formatHHMM, isTravelEventsCategory } from "@/lib/utils";
 import { logAudit } from "@/lib/sync/audit";
-import { PRIORITY_TODOIST_TO_NOTION } from "@/lib/sync/mappings";
+import {
+  pairFieldsFromNotion,
+  pairFieldsFromTodoist,
+  pickPairDate,
+  PRIORITY_TODOIST_TO_NOTION,
+  type PairFields,
+} from "@/lib/sync/mappings";
 import {
   applyDashboardToggle,
   insertTaskLinkForPair,
@@ -37,6 +43,12 @@ import {
 } from "@/lib/sync/notion";
 import { reconcileAllLinks, type ReconcileSummary } from "@/lib/sync/reconcile";
 import { getInboxProjectId, syncTodoist, syncTodoistTasksByIds } from "@/lib/sync/todoist";
+import {
+  asRecord,
+  moveTodoistOccurrence,
+  readRecurrence,
+  type RecurrenceSnapshot,
+} from "@/lib/sync/todoist-recurrence";
 
 export type QuickAddResult =
   | { ok: true; summary?: string; warning?: string }
@@ -71,6 +83,8 @@ export async function quickAddAction(
   // so the task content stays clean ("reply to investor" rather than "reply to investor tomorrow 9am").
   const parsed = chrono.parse(text, new Date(), { forwardDate: true })[0];
   const dueDate = parsed?.start.date() ?? null;
+  // "In 2 hours" comes back to the millisecond. Whole minutes are all the two apps show.
+  dueDate?.setSeconds(0, 0);
   const dueHasTime = parsed?.start.isCertain("hour") === true;
   const dueDateOnly = dueDate ? formatDateOnlyLocal(dueDate) : null;
   const content = parsed
@@ -139,6 +153,7 @@ export async function quickAddAction(
           notionParentPageId: selectedNotionProjectId,
           title: content,
           dueDate: dueDateOnly,
+          dueTime: dueDate && dueHasTime ? formatHHMM(dueDate) : null,
           priority: priority ? PRIORITY_TODOIST_TO_NOTION[toTodoistApiPriority(priority)] : null,
         });
         await syncTodoistTasksByIds([created.id]);
@@ -231,107 +246,6 @@ type DueInput = {
   todoistPayload: { due_date?: string; due_datetime?: string; due_string?: string };
 };
 
-/**
- * The parts of a Todoist due that describe its repeat rule, read from the cache
- * so a date move can put them back untouched.
- */
-type RecurrenceSnapshot = {
-  isRecurring: boolean;
-  /** The natural-language rule, e.g. "every day 7pm". */
-  ruleString: string | null;
-  lang: string | null;
-  timezone: string | null;
-};
-
-async function readRecurrenceSnapshot(taskId: string): Promise<RecurrenceSnapshot> {
-  const [task] = await db
-    .select({
-      raw: schema.todoistTasks.raw,
-      dueString: schema.todoistTasks.dueString,
-      dueIsRecurring: schema.todoistTasks.dueIsRecurring,
-    })
-    .from(schema.todoistTasks)
-    .where(eq(schema.todoistTasks.id, taskId));
-
-  const rawDue = asRecord(asRecord(task?.raw).due);
-  const asString = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
-
-  return {
-    isRecurring: Boolean(task?.dueIsRecurring || rawDue.isRecurring || rawDue.is_recurring),
-    ruleString: task?.dueString ?? asString(rawDue.string),
-    lang: asString(rawDue.lang),
-    timezone: asString(rawDue.timezone),
-  };
-}
-
-/**
- * Move a recurring task's next occurrence without disturbing its repeat rule.
- *
- * The REST endpoint can only take `due_date`/`due_datetime`/`due_string`, and any
- * of them replaces the whole due — which drops the recurrence. The Sync API's
- * `item_update` accepts a full `due` object instead, so we hand back the original
- * `string` and `is_recurring` alongside the new date, which is what Todoist's own
- * clients do when you reschedule a repeating task.
- */
-async function updateTodoistRecurringDueViaSync(args: {
-  token: string;
-  taskId: string;
-  /** Local `YYYY-MM-DD` or `YYYY-MM-DDTHH:mm:ss`, or a UTC ISO string when the rule is zoned. */
-  date: string;
-  recurrence: RecurrenceSnapshot;
-}) {
-  const body = new URLSearchParams({
-    commands: JSON.stringify([
-      {
-        type: "item_update",
-        uuid: crypto.randomUUID(),
-        args: {
-          id: args.taskId,
-          due: {
-            date: args.date,
-            string: args.recurrence.ruleString,
-            is_recurring: true,
-            lang: args.recurrence.lang ?? "en",
-            timezone: args.recurrence.timezone,
-          },
-        },
-      },
-    ]),
-  });
-
-  const res = await fetch("https://api.todoist.com/api/v1/sync", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${args.token}`,
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body,
-    cache: "no-store",
-  });
-
-  const text = await res.text().catch(() => "");
-  if (!res.ok) throw new Error(text || `HTTP ${res.status}: ${res.statusText}`);
-
-  // The Sync API answers 200 even when an individual command fails; the verdict
-  // per command lives in sync_status.
-  const status = asRecord(asRecord(safeJson(text)).sync_status);
-  for (const value of Object.values(status)) {
-    if (value === "ok") continue;
-    const err = asRecord(value);
-    throw new Error(
-      typeof err.error === "string" ? err.error : `Todoist rejected the reschedule: ${text.slice(0, 200)}`,
-    );
-  }
-}
-
-function safeJson(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-
 function parseDueInput(dueDateInput: string | null, dueTimeInput?: string | null): DueInput {
   const dueDate = dueDateInput?.trim() || null;
   const dueTime = dueTimeInput?.trim() || null;
@@ -364,12 +278,6 @@ function parseDueInput(dueDateInput: string | null, dueTimeInput?: string | null
     dueAt,
     todoistPayload: { due_date: dueDate },
   };
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? { ...(value as Record<string, unknown>) }
-    : {};
 }
 
 async function patchTodoistDueCache(
@@ -423,16 +331,115 @@ async function patchTodoistDueCache(
     .where(eq(schema.todoistTasks.id, taskId));
 }
 
-async function patchNotionDueCache(pageId: string, due: DueInput) {
+async function patchNotionDueCache(pageId: string, due: DueInput, dateEnd: Date | null) {
   await db
     .update(schema.notionPages)
     .set({
       dateStart: due.dueAt,
-      dateEnd: null,
+      dateEnd,
       dateIsDatetime: Boolean(due.dueTime),
       updatedAt: new Date(),
     })
     .where(eq(schema.notionPages.id, pageId));
+}
+
+/**
+ * Give a task a new due on whichever sides it has, and nothing but the due: a
+ * repeating task keeps its rule and a Notion date range keeps its length.
+ */
+async function writeDue({
+  todoistTaskId,
+  notionPageId,
+  due,
+}: {
+  todoistTaskId: string | null;
+  notionPageId: string | null;
+  due: DueInput;
+}): Promise<{ isRepeating: boolean }> {
+  let isRepeating = false;
+
+  if (todoistTaskId) {
+    const token = process.env.TODOIST_TOKEN;
+    if (!token) throw new Error("TODOIST_TOKEN missing");
+    const [task] = await db
+      .select()
+      .from(schema.todoistTasks)
+      .where(eq(schema.todoistTasks.id, todoistTaskId));
+    const recurrence = readRecurrence(task);
+    isRepeating = recurrence.isRecurring;
+
+    // Moving a repeating task means moving its next occurrence, not replacing
+    // the rule — REST can only do the latter, so those go through the Sync API.
+    // Clearing the date (no `dueDate`) genuinely does end the repeat, so it
+    // stays on the REST path.
+    const keepsRule = recurrence.isRecurring && recurrence.ruleString != null;
+    if (keepsRule && due.dueDate) {
+      await moveTodoistOccurrence({
+        token,
+        taskId: todoistTaskId,
+        to: { dueDate: due.dueDate, dueTime: due.dueTime, dueAt: due.dueAt },
+        recurrence,
+      });
+    } else {
+      await updateTodoistTaskDueViaRest({
+        token,
+        taskId: todoistTaskId,
+        payload: due.todoistPayload,
+      });
+    }
+    await syncTodoistTasksByIds([todoistTaskId]).catch(() => {});
+    await patchTodoistDueCache(todoistTaskId, due, keepsRule && due.dueDate ? recurrence : null);
+  }
+
+  if (notionPageId) {
+    const [page] = await db
+      .select()
+      .from(schema.notionPages)
+      .where(eq(schema.notionPages.id, notionPageId));
+    const dateEnd =
+      page && due.dueAt
+        ? rangeEndAfterMove(
+            { start: page.dateStart, end: page.dateEnd, isDatetime: page.dateIsDatetime },
+            { start: due.dueAt, isDatetime: due.dueTime != null },
+          )
+        : null;
+    await updateNotionTaskDate(
+      notionPageId,
+      due.dueDate ? { dueDate: due.dueDate, dueTime: due.dueTime, dateEnd } : null,
+    );
+    await patchNotionDueCache(notionPageId, due, dateEnd);
+  }
+
+  return { isRepeating };
+}
+
+/**
+ * What a new day means for a task, coming from a form that knows nothing about
+ * times. `null` when it is the day the task already has. Otherwise the task moves
+ * to that day and keeps its time.
+ */
+function dueForDay(day: string | null, current: PairFields["date"]): DueInput | null {
+  const dueDate = day?.trim() || null;
+  if (dueDate === (current ? formatDateOnlyLocal(current.value) : null)) return null;
+  return parseDueInput(dueDate, dueDate && current?.isDatetime ? formatHHMM(current.value) : null);
+}
+
+/** The date the dashboard shows for a sub-task. See `notionToSubtask`. */
+async function shownDate(
+  notionPageId: string,
+  todoistTaskId: string | null,
+): Promise<PairFields["date"]> {
+  const [page] = await db
+    .select()
+    .from(schema.notionPages)
+    .where(eq(schema.notionPages.id, notionPageId));
+  const [task] = todoistTaskId
+    ? await db.select().from(schema.todoistTasks).where(eq(schema.todoistTasks.id, todoistTaskId))
+    : [];
+  return pickPairDate(
+    page ? pairFieldsFromNotion(page).date : null,
+    task ? pairFieldsFromTodoist(task).date : null,
+  );
 }
 
 async function patchNotionTripDatesCache(
@@ -586,6 +593,7 @@ export async function moveTaskToProjectAction(args: {
 }
 
 // Toggle a task's done state. Updates Todoist + Notion APIs, linked mirrors, cache.
+// `rolledForward`: it repeats, so ticking it moved it to its next date, still open.
 export async function toggleTaskDoneAction(args: {
   notionPageId: string | null;
   todoistTaskId: string | null;
@@ -602,8 +610,8 @@ export async function toggleTaskDoneAction(args: {
   }
 
   try {
-    await applyDashboardToggle(args);
-    return { ok: true } as const;
+    const { rolledForward } = await applyDashboardToggle(args);
+    return { ok: true, rolledForward } as const;
   } catch (e) {
     await logAudit({
       source: "dashboard",
@@ -690,50 +698,14 @@ export async function setTodoistTaskDueAction(args: {
         .where(eq(schema.taskLinks.id, link.id));
     }
 
-    let keptRecurrence: RecurrenceSnapshot | null = null;
-
-    if (todoistTaskId) {
-      // Moving a repeating task means moving its next occurrence, not replacing
-      // the rule — REST can only do the latter, so those go through the Sync API.
-      // Clearing the date (no `dueDate`) genuinely does end the repeat, so it
-      // stays on the REST path.
-      const recurrence = await readRecurrenceSnapshot(todoistTaskId);
-      if (recurrence.isRecurring && recurrence.ruleString && due.dueDate) {
-        await updateTodoistRecurringDueViaSync({
-          token: todoistToken!,
-          taskId: todoistTaskId,
-          date: todoistRecurrenceDateArg({
-            dueDate: due.dueDate,
-            dueTime: due.dueTime,
-            dueAt: due.dueAt,
-            timezone: recurrence.timezone,
-          }),
-          recurrence,
-        });
-        keptRecurrence = recurrence;
-      } else {
-        await updateTodoistTaskDueViaRest({
-          token: todoistToken!,
-          taskId: todoistTaskId,
-          payload: due.todoistPayload,
-        });
-      }
-      await syncTodoistTasksByIds([todoistTaskId]).catch(() => {});
-      await patchTodoistDueCache(todoistTaskId, due, keptRecurrence);
-    }
-    if (notionPageId) {
-      await updateNotionTaskDate(
-        notionPageId,
-        due.dueDate ? { dueDate: due.dueDate, dueTime: due.dueTime } : null,
-      );
-      await patchNotionDueCache(notionPageId, due);
-    }
+    const { isRepeating } = await writeDue({ todoistTaskId, notionPageId, due });
 
     // If the pair is linked, run a mirror to catch any other field drift in the same request.
-    // Picks the direction by whichever side we touched (or Notion when both sides hit).
+    // Notion leads, except for a repeating task: its page may still say Done from the last
+    // occurrence, and must not tick the one that was just given a new date.
     if (link) {
       try {
-        if (notionPageId) await mirrorTodoistFromNotion(notionPageId);
+        if (notionPageId && !isRepeating) await mirrorTodoistFromNotion(notionPageId);
         else if (todoistTaskId) await mirrorNotionFromTodoist(todoistTaskId);
       } catch (e) {
         await logAudit({
@@ -853,53 +825,60 @@ export async function createProjectSubtaskAction(args: {
   }
 }
 
+/**
+ * Edit a project's sub-task, on both sides if it is linked. Leave out whatever
+ * the user didn't touch: the forms that call this can't show a time of day, so
+ * sending the day along with every edit is how times used to get lost.
+ */
 export async function updateProjectSubtaskAction(args: {
   notionPageId: string;
   title: string;
-  dueDate: string | null;
+  /** `YYYY-MM-DD`, or `null` to clear the date. */
+  dueDate?: string | null;
   description?: string | null;
 }): Promise<CrossPostResult> {
   const session = await auth();
   if (!session) return { ok: false, error: "Not signed in" };
   if (!args.notionPageId) return { ok: false, error: "Missing task page" };
-  if (!args.title.trim()) return { ok: false, error: "Task title is required" };
+  const title = args.title.trim();
+  if (!title) return { ok: false, error: "Task title is required" };
   if (!process.env.NOTION_TOKEN) return { ok: false, error: "NOTION_TOKEN missing" };
   let pendingLinkId: string | null = null;
 
   try {
-    const description = args.description?.trim() ?? "";
-    const due = parseDueInput(args.dueDate, null);
-    const [link] = await db
-      .select()
-      .from(schema.taskLinks)
-      .where(eq(schema.taskLinks.notionPageId, args.notionPageId));
+    const { notionPageId } = args;
+    const link = await resolveDueTaskLink({ notionPageId });
+    const todoistTaskId = link?.todoistTaskId ?? null;
     const todoistToken = process.env.TODOIST_TOKEN;
     if (link && !todoistToken) {
       return { ok: false, error: "TODOIST_TOKEN missing" };
     }
+    const description =
+      args.description === undefined ? undefined : (args.description?.trim() ?? "");
+    const due =
+      args.dueDate === undefined
+        ? null
+        : dueForDay(args.dueDate, await shownDate(notionPageId, todoistTaskId));
 
-    await updateNotionProjectSubtask({
-      ...args,
-      description,
-    });
-
-    if (link && todoistToken) {
-      const api = new TodoistApi(todoistToken);
+    if (link) {
       pendingLinkId = link.id;
       await db
         .update(schema.taskLinks)
         .set({ pendingOrigin: "dashboard" })
         .where(eq(schema.taskLinks.id, link.id));
-      await api.updateTask(link.todoistTaskId, { content: args.title.trim(), description });
-      await updateTodoistTaskDueViaRest({
-        token: todoistToken,
-        taskId: link.todoistTaskId,
-        payload: due.todoistPayload,
-      });
-      await syncTodoistTasksByIds([link.todoistTaskId]).catch(() => {});
-      await patchTodoistDueCache(link.todoistTaskId, due);
-      await refreshTaskLinkHash(link.id);
     }
+
+    await updateNotionProjectSubtask({ notionPageId, title, description });
+    if (todoistTaskId && todoistToken) {
+      await new TodoistApi(todoistToken).updateTask(todoistTaskId, {
+        content: title,
+        ...(description === undefined ? {} : { description }),
+      });
+      await syncTodoistTasksByIds([todoistTaskId]).catch(() => {});
+    }
+    if (due) await writeDue({ todoistTaskId, notionPageId, due });
+
+    if (link) await refreshTaskLinkHash(link.id);
     return { ok: true };
   } catch (e) {
     if (pendingLinkId) {

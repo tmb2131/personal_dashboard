@@ -76,14 +76,6 @@ vi.mock("@/lib/utils", () => ({
     }),
 }));
 
-vi.mock("@/lib/date-utils", () => ({
-  parseDateOnlyLocal: (input: string) => {
-    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(input);
-    if (!match) return null;
-    return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-  },
-}));
-
 vi.mock("@/lib/meeting-url", () => ({
   extractMeetingUrl: () => null,
 }));

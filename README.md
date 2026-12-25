@@ -20,16 +20,24 @@ The plan and architecture decisions live in [`/Users/tombrosens/.claude/plans/i-
 - Todoist sync (tasks + projects) → Postgres (full + targeted task upserts for webhooks).
 - Linking model: `task_links` and `category_project_links` tables, plus a heuristic title-match backfill.
 - **Reconcile** (daily cron, or the dashboard button) is the "make both apps agree" button. It refreshes the Notion and Todoist caches, then runs five passes:
-  1. **Adopt** — an unlinked Notion sub-task and an unlinked Todoist task that share a title *one-for-one* get the `task_links` row they were always missing. Two rows on either side stay ambiguous and are reported, never guessed at; `link-backfill.ts` is where a human resolves those.
+  1. **Adopt** — an unlinked Notion sub-task and an unlinked Todoist task that share a title *one-for-one* get the `task_links` row they were always missing, and are merged: what one side left blank is filled in from the other, and where both are filled in and disagree the newer one wins. Two rows on either side stay ambiguous and are reported, never guessed at; `link-backfill.ts` is where a human resolves those.
   2. **Drift** — re-hash every pair and re-mirror whichever side moved.
   3. **Notion → Todoist** — create the Todoist side of Notion sub-tasks that never had one. New tasks land in the Todoist project named **Notion** (the inbox if there is no such project).
   4. **Todoist → Notion** — create the Notion side of Todoist tasks that never had one, filed under the Notion project row whose title matches their Todoist project and under the project row named **Inbox** when nothing matches. Todoist's own inbox is called "Inbox" too, so unfiled work lands in the Notion Inbox by the same rule. Tasks in the Todoist **Recurring** project (and anything nested under it) are habits, not tasks, and are left out entirely.
   5. **File out of the inbox** — a linked task sitting in the Todoist **Inbox** whose Notion page is filed under a project other than **Inbox** moves into the Todoist project whose name matches that Notion project, falling back to the **Notion** project when no name matches. It only ever moves tasks *out* of the inbox: a task you filed yourself stays where you put it. Nothing is remembered between runs, so Notion's filing keeps winning — drag a filed task back into the inbox and the next run files it again. Todoist sub-tasks are left alone (the move endpoint takes a project *or* a parent, so filing one would detach it), and a task with no matching project and no **Notion** project to fall back on is reported rather than moved somewhere arbitrary.
 
   Passes 3 and 4 are the only automatic *creates* — every other path is link-aware and skips a task with no link yet. Both are capped per run and hold back a task whose title the other side already carries; the toast says how many are left and how many were held back. Pass 5 is capped per run too, and reports what it could not place.
-- **M3 — Orchestrator:** link-aware mirroring (`lib/sync/orchestrator.ts`), `audit_log`, recurring Todoist instance repair when links bump to a new task id.
+- **M3 — Orchestrator:** link-aware mirroring (`lib/sync/orchestrator.ts`), `audit_log`, ticks on repeating tasks that move both sides to the next date.
 - **M4 — Writes:** dashboard task checkbox calls Notion + Todoist APIs and updates `task_links` / local cache (`applyDashboardToggle`).
 - **M6:** webhook payload size limits + structured `audit_log`; installable PWA manifest (`src/app/manifest.ts` + `public/icon.svg`); backups documented below.
+
+## How linked tasks behave
+
+What you change in one app shows up in the other. These cases are less obvious:
+
+- **Repeating tasks.** Ticking one, in either app or on the dashboard, completes one occurrence: the Todoist task and the Notion page both move to the next date and stay open. Notion can't show that a task repeats, so nothing you do there ends the repeat. A new date moves the current occurrence, and a cleared date is ignored. To stop a repeat, change it in Todoist or clear the date on the dashboard.
+- **Times and date ranges.** Todoist has no end dates, so when a task with a range in Notion moves, the end moves along and the range keeps its length. If only Todoist knows the time, the dashboard shows it as long as both sides agree on the day.
+- **Archived, ignored or deleted in Notion.** The Todoist task is closed, unless it repeats: closing would only move it to its next date, so it is left as it is.
 
 ## Backups (Neon + optional `pg_dump`)
 
@@ -174,12 +182,14 @@ src/
       notion.ts              — pulls To-Dos + Categories
       todoist.ts             — pulls tasks + projects
       gcal.ts                — Calendar window + incremental + watch helpers + watch health
-      orchestrator.ts        — link mirroring, recurring repair, dashboard toggle
+      orchestrator.ts        — link mirroring, merging new pairs, ticks on repeating tasks, dashboard toggle
+      link-sync-rules.ts     — the decisions behind it, free of database and API calls
+      todoist-recurrence.ts  — moves a repeating task without losing its repeat rule
       audit.ts               — append-only audit_log writer
       mappings.ts            — Notion ↔ Todoist field translation (single source of truth)
       link-backfill.ts       — heuristic title-match linker
       reconcile.ts           — refresh both caches, then adopt → drift → both backfills → refile
-      link-adoption.ts       — links unlinked rows that match one-for-one on title
+      link-adoption.ts       — links and merges unlinked rows that match one-for-one on title
       mirror-backfill.ts     — creates the Todoist side of never-mirrored Notion sub-tasks
       notion-backfill.ts     — creates the Notion side of never-mirrored Todoist tasks
       project-refile.ts      — moves linked Todoist inbox tasks into the project Notion filed them under

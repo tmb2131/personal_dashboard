@@ -75,41 +75,19 @@ export function TaskDetailExpansion({
       const nextDueDate = dueDateDraft || null;
       const nextDueTime = dueDateDraft ? (dueTimeDraft || null) : null;
 
-      if (titleChanged && t.notionPageId) {
-        // updateProjectSubtaskAction writes title + due + description in one call
-        // (Notion + linked Todoist). Fold any concurrent changes in.
-        const result = await updateProjectSubtaskAction({
-          notionPageId: t.notionPageId,
-          title: nextTitle,
-          dueDate: dueChanged ? nextDueDate : initialDueDate || null,
-          description: descriptionChanged ? nextDescription : initialDescription,
-        });
-        if (!result.ok) {
-          setError(result.error);
-          return;
-        }
-        // If due also changed and we passed it above, we're done. Same for
-        // description. But Todoist due/time updates need the time component,
-        // which the project action does not accept — push it separately when
-        // a time-of-day was added/changed.
-        if (dueChanged && nextDueTime !== initialDueTime) {
-          const dueResult = await setTodoistTaskDueAction({
-            todoistTaskId: t.todoistTaskId,
-            notionPageId: t.notionPageId,
-            dueDate: nextDueDate,
-            dueTime: nextDueTime,
-          });
-          if (!dueResult.ok) {
-            setError(dueResult.error);
-            return;
-          }
-        }
-        router.refresh();
-        return;
-      }
-
       const steps: Array<() => Promise<CrossPostResult>> = [];
-      if (titleChanged && !t.notionPageId && t.todoistTaskId) {
+      // One call for title and description, in Notion and the linked Todoist
+      // task. The due date goes separately: only that action takes a time.
+      const savedWithTitle = titleChanged && Boolean(t.notionPageId);
+      if (savedWithTitle) {
+        steps.push(() =>
+          updateProjectSubtaskAction({
+            notionPageId: t.notionPageId!,
+            title: nextTitle,
+            ...(descriptionChanged ? { description: nextDescription } : {}),
+          }),
+        );
+      } else if (titleChanged && t.todoistTaskId) {
         steps.push(() =>
           setTodoistTaskContentAction({ todoistTaskId: t.todoistTaskId!, content: nextTitle }),
         );
@@ -124,7 +102,7 @@ export function TaskDetailExpansion({
           }),
         );
       }
-      if (descriptionChanged && t.todoistTaskId) {
+      if (descriptionChanged && t.todoistTaskId && !savedWithTitle) {
         steps.push(() =>
           setTodoistTaskDescriptionAction({
             todoistTaskId: t.todoistTaskId!,

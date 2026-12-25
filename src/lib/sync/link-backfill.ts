@@ -1,6 +1,7 @@
 import { db, notionPageColumns, schema } from "@/lib/db";
 import { eq } from "drizzle-orm";
-import { normalizeTitleForMatch as normalize, syncHash } from "./mappings";
+import { UNMERGED_LINK_HASH } from "./link-sync-rules";
+import { normalizeTitleForMatch as normalize } from "./mappings";
 
 // Returns proposed title-match links between Notion pages and Todoist tasks
 // that aren't already linked. The caller (a UI screen) approves them before
@@ -84,19 +85,7 @@ export async function writeProposedLinks(
         id: crypto.randomUUID(),
         notionPageId: np.id,
         todoistTaskId: tt.id,
-        lastSyncHash: syncHash({
-          title: np.title,
-          status: np.status,
-          date: np.dateStart,
-          priority: np.priority,
-          categoryOrProjectId: np.categoryId ?? tt.projectId ?? null,
-          todoist: {
-            content: tt.content,
-            checked: tt.checked,
-            dueDate: tt.dueDate,
-            priority: tt.priority,
-          },
-        }),
+        lastSyncHash: UNMERGED_LINK_HASH,
         pendingOrigin: null,
       };
     })

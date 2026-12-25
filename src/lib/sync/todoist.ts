@@ -173,7 +173,6 @@ export type SyncTodoistResult = {
   tasks: number;
   changedTaskIds: string[];
   completedTaskIds: string[];
-  completedRecurringTaskIds: string[];
 };
 
 export async function syncTodoist(): Promise<SyncTodoistResult> {
@@ -181,7 +180,6 @@ export async function syncTodoist(): Promise<SyncTodoistResult> {
   const now = new Date();
   const changedTaskIds: string[] = [];
   const completedTaskIds: string[] = [];
-  const completedRecurringTaskIds: string[] = [];
 
   if (projects.length) {
     await db
@@ -244,7 +242,9 @@ export async function syncTodoist(): Promise<SyncTodoistResult> {
     changedTaskIds.push(...changed.map((row) => row.id));
   }
 
-  // Anything still open locally that the API no longer lists has been completed.
+  // Anything still open locally that the API no longer lists has been completed or
+  // deleted. A repeating task isn't among them after a tick: it stays listed, with
+  // its next date.
   // Guarded on a non-empty response: an API hiccup returning zero tasks would
   // otherwise mark the entire table complete and mirror that to Notion.
   if (tasks.length) {
@@ -260,15 +260,9 @@ export async function syncTodoist(): Promise<SyncTodoistResult> {
           ),
         ),
       )
-      .returning({
-        id: schema.todoistTasks.id,
-        dueIsRecurring: schema.todoistTasks.dueIsRecurring,
-      });
+      .returning({ id: schema.todoistTasks.id });
 
-    for (const row of completed) {
-      completedTaskIds.push(row.id);
-      if (row.dueIsRecurring) completedRecurringTaskIds.push(row.id);
-    }
+    completedTaskIds.push(...completed.map((row) => row.id));
   }
 
   await db
@@ -287,7 +281,6 @@ export async function syncTodoist(): Promise<SyncTodoistResult> {
     tasks: tasks.length,
     changedTaskIds,
     completedTaskIds,
-    completedRecurringTaskIds,
   };
 }
 

@@ -1,27 +1,26 @@
 /**
  * Adopt the pairs that were obviously the same task all along.
  *
- * Runs first in a reconcile, before the drift scan and before either create
- * pass, because a link written here turns a would-be duplicate into a pair the
- * rest of the run can repair.
+ * Runs before either create pass, in a reconcile and in the Notion webhook,
+ * because a link written here turns a would-be duplicate into a pair. Each new
+ * pair is merged on the spot: whatever only one side knew is filled in on the
+ * other (see `mergePairFields`).
  */
 
 import { and, eq, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
+import { mapBoundedConcurrent } from "@/lib/sync/concurrency";
 import { pairExactTitleMatches } from "@/lib/sync/link-adoption-utils";
+import { UNMERGED_LINK_HASH } from "@/lib/sync/link-sync-rules";
+import { mirrorTodoistFromNotion } from "@/lib/sync/orchestrator";
 import { collectRecurringProjectIds } from "@/lib/sync/todoist-projects";
 
 /** Cap on how many rows an audit payload names, so one run can't write a novel. */
 const AUDIT_SAMPLE = 40;
 
-/**
- * A hash no `hashForPair` result can equal, since that returns a non-empty hex
- * string. Storing it means the drift scan later in the same run sees the pair
- * as changed and mirrors the newer side over the older one, rather than taking
- * a snapshot of two rows that disagree and calling it in-sync.
- */
-const FORCE_DRIFT_HASH = "";
+/** The first run on an old workspace can find dozens of pairs, a few requests each. */
+const ADOPT_CONCURRENCY = 5;
 
 export type LinkAdoptionSummary = {
   /** Titles carried by unlinked rows on both sides. */
@@ -110,7 +109,7 @@ export async function adoptExactTitleMatches(): Promise<LinkAdoptionSummary> {
     });
   }
 
-  for (const pair of pairing.adopt) {
+  await mapBoundedConcurrent(pairing.adopt, ADOPT_CONCURRENCY, async (pair) => {
     try {
       // One row at a time, and `onConflictDoNothing` on top: both sides carry a
       // unique index, so a concurrent run that got there first should be a
@@ -121,7 +120,7 @@ export async function adoptExactTitleMatches(): Promise<LinkAdoptionSummary> {
           id: crypto.randomUUID(),
           notionPageId: pair.notionPageId,
           todoistTaskId: pair.todoistTaskId,
-          lastSyncHash: FORCE_DRIFT_HASH,
+          lastSyncHash: UNMERGED_LINK_HASH,
           lastSyncAt: new Date(),
           pendingOrigin: null,
         })
@@ -129,7 +128,8 @@ export async function adoptExactTitleMatches(): Promise<LinkAdoptionSummary> {
         .returning({ id: schema.taskLinks.id });
       // Nothing returned means the conflict clause swallowed it; counting it
       // would tell the user a link was made when one already existed.
-      if (written.length) summary.adopted++;
+      if (!written.length) return;
+      summary.adopted++;
     } catch (e) {
       const msg = (e as Error).message;
       summary.errors.push({
@@ -143,8 +143,13 @@ export async function adoptExactTitleMatches(): Promise<LinkAdoptionSummary> {
         payload: { ...pair },
         error: msg,
       });
+      return;
     }
-  }
+
+    // The mirror logs a failure itself, and the link stays marked as unmerged, so
+    // the next thing to happen to either side finishes the job.
+    await mirrorTodoistFromNotion(pair.notionPageId).catch(() => {});
+  });
 
   if (pairing.adopt.length) {
     await logAudit({

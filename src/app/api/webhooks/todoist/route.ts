@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
-import { mirrorNotionFromTodoist, repairRecurringTodoistLink } from "@/lib/sync/orchestrator";
+import { mirrorNotionFromTodoist } from "@/lib/sync/orchestrator";
 import {
   deleteTodoistTaskCacheRow,
   markTodoistProjectArchived,
@@ -158,20 +158,12 @@ async function runTodoistWebhookWork({
         return;
       }
 
-      const [before] = await db
-        .select()
-        .from(schema.todoistTasks)
-        .where(eq(schema.todoistTasks.id, id));
-
       const completed = eventName === "item:completed";
       const syncResult = await syncTodoistTasksByIds([id], {
         assumedCompletedIds: completed ? new Set([id]) : undefined,
       });
 
       try {
-        // Mirror completion against the original task id first. For recurring tasks, repairing the
-        // link before mirroring points to the new open instance and prevents the completed status
-        // from propagating to the app.
         await mirrorNotionFromTodoist(id);
       } catch (e) {
         await logAudit({
@@ -182,16 +174,10 @@ async function runTodoistWebhookWork({
         });
       }
 
-      let repairedTodoistTaskId: string | undefined;
-      if (completed && before?.dueIsRecurring) {
-        const rep = await repairRecurringTodoistLink(id);
-        if (rep.repaired) repairedTodoistTaskId = rep.newTodoistTaskId;
-      }
-
       await logAudit({
         source: "webhook-todoist",
         op: "incremental",
-        payload: { eventName, id, fingerprint, repairedTodoistTaskId, ...syncResult },
+        payload: { eventName, id, fingerprint, ...syncResult },
       });
       return;
     }

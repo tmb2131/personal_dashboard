@@ -42,7 +42,6 @@ function summarize(r: ReconcileOk): ReconcileToast {
     r.backfill.created +
     r.notionBackfill.created +
     r.adopted.adopted +
-    r.refresh.recurringRepaired +
     r.refiled.moved;
   const errorCount =
     r.errors.length +
@@ -102,9 +101,6 @@ function summarize(r: ReconcileOk): ReconcileToast {
   if (r.mirroredToTodoist) parts.push(`${r.mirroredToTodoist} → Todoist`);
   if (toNotion) parts.push(`${toNotion} → Notion`);
   if (r.closedArchived) parts.push(`${r.closedArchived} closed`);
-  if (r.refresh.recurringRepaired) {
-    parts.push(`${r.refresh.recurringRepaired} recurring repaired`);
-  }
   return { kind: "success", message: `Reconcile: ${parts.join(", ")}.${suffix}` };
 }
 

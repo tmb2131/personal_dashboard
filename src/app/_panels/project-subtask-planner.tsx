@@ -15,6 +15,10 @@ function toDateInputValue(d: Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+type Subtask = Project["subtasks"][number];
+
+const dateInputOf = (task: Subtask) => (task.date ? toDateInputValue(task.date) : "");
+
 function dueLabel(date: Date | null): string {
   if (!date) return "No due date";
   return date.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
@@ -35,7 +39,8 @@ export function ProjectSubtaskPlanner({
   const [newDescription, setNewDescription] = useState("");
   const [newDueDate, setNewDueDate] = useState("");
   const [taskError, setTaskError] = useState<string | null>(null);
-  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  /** The sub-task as it was when editing began, to tell what the user changed. */
+  const [editingTask, setEditingTask] = useState<Subtask | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [editingDescription, setEditingDescription] = useState("");
   const [editingDueDate, setEditingDueDate] = useState("");
@@ -63,24 +68,27 @@ export function ProjectSubtaskPlanner({
     });
   };
 
-  const beginEdit = (task: Project["subtasks"][number]) => {
+  const beginEdit = (task: Subtask) => {
     if (!task.notionPageId) return;
-    setEditingTaskId(task.notionPageId);
+    setEditingTask(task);
     setEditingTitle(task.title);
     setEditingDescription(task.description ?? "");
-    setEditingDueDate(task.date ? toDateInputValue(task.date) : "");
+    setEditingDueDate(dateInputOf(task));
     setTaskError(null);
   };
 
   const saveEdit = () => {
-    if (!editingTaskId || !editingTitle.trim()) return;
+    const notionPageId = editingTask?.notionPageId;
+    if (!notionPageId || !editingTitle.trim()) return;
+    const descriptionChanged = editingDescription !== (editingTask.description ?? "");
+    const dueChanged = editingDueDate !== dateInputOf(editingTask);
     setTaskError(null);
     startTaskTransition(async () => {
       const result = await updateProjectSubtaskAction({
-        notionPageId: editingTaskId,
+        notionPageId,
         title: editingTitle.trim(),
-        description: editingDescription,
-        dueDate: editingDueDate || null,
+        ...(descriptionChanged ? { description: editingDescription } : {}),
+        ...(dueChanged ? { dueDate: editingDueDate || null } : {}),
       });
       if (!result.ok) {
         setTaskError(result.error);
@@ -89,7 +97,7 @@ export function ProjectSubtaskPlanner({
       // After the await we're outside the transition: close the editor in a
       // nested one with the refresh, or the old sub-task flashes back first.
       startTaskTransition(() => {
-        setEditingTaskId(null);
+        setEditingTask(null);
         setEditingTitle("");
         setEditingDescription("");
         setEditingDueDate("");
@@ -98,7 +106,7 @@ export function ProjectSubtaskPlanner({
     });
   };
 
-  const toggleSubtaskDone = (task: Project["subtasks"][number]) => {
+  const toggleSubtaskDone = (task: Subtask) => {
     if (!task.notionPageId && !task.todoistTaskId) return;
     setTaskError(null);
     startTaskTransition(async () => {
@@ -123,7 +131,9 @@ export function ProjectSubtaskPlanner({
         <ul className="space-y-1 pb-2">
           {subtasks.map((s) => {
             const rowKey = s.notionPageId ?? s.key;
-            const isEditing = Boolean(s.notionPageId && editingTaskId === s.notionPageId);
+            const isEditing = Boolean(
+              s.notionPageId && editingTask?.notionPageId === s.notionPageId,
+            );
             return (
               <li key={rowKey} className="rounded border border-border px-2.5 py-2">
                 {isEditing ? (
@@ -161,7 +171,7 @@ export function ProjectSubtaskPlanner({
                       <button
                         type="button"
                         onClick={() => {
-                          setEditingTaskId(null);
+                          setEditingTask(null);
                           setEditingTitle("");
                           setEditingDescription("");
                           setEditingDueDate("");

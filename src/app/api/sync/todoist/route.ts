@@ -19,8 +19,7 @@ export async function POST() {
     const changed =
       result.changedTaskIds.length > 0 ||
       result.completedTaskIds.length > 0 ||
-      reconciliation.mirrored > 0 ||
-      reconciliation.repaired > 0;
+      reconciliation.mirrored > 0;
 
     return NextResponse.json({ ok: true, changed, ...result, reconciliation });
   } catch (e) {

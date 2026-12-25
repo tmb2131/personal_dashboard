@@ -15,7 +15,7 @@ const state = vi.hoisted(() => ({
   /** Ids the fake DB reports back from the task upsert's RETURNING. */
   upsertReturns: [] as { id: string }[],
   /** Rows the fake DB reports back from the completion sweep's RETURNING. */
-  completionReturns: [] as { id: string; dueIsRecurring: boolean }[],
+  completionReturns: [] as { id: string }[],
   calls: [] as string[],
 }));
 
@@ -127,32 +127,24 @@ describe("syncTodoist change detection", () => {
 });
 
 describe("syncTodoist completion sweep", () => {
-  it("splits swept rows into completed and completed-recurring", async () => {
+  it("reports the rows it swept as completed", async () => {
     state.tasks = [task("1")];
-    state.completionReturns = [
-      { id: "9", dueIsRecurring: false },
-      { id: "10", dueIsRecurring: true },
-    ];
+    state.completionReturns = [{ id: "9" }, { id: "10" }];
 
     const result = await syncTodoist();
 
     expect(result.completedTaskIds).toEqual(["9", "10"]);
-    // Recurring completions also appear in the plain completed list — the
-    // recurring-link repair in reconcile runs in addition to the mirror, not
-    // instead of it.
-    expect(result.completedRecurringTaskIds).toEqual(["10"]);
   });
 
   it("does not sweep when the API returns zero tasks", async () => {
     // An API hiccup returning an empty list must not mark the whole table
     // complete and mirror that to Notion.
     state.tasks = [];
-    state.completionReturns = [{ id: "9", dueIsRecurring: false }];
+    state.completionReturns = [{ id: "9" }];
 
     const result = await syncTodoist();
 
     expect(state.calls).not.toContain("update:todoistTasks");
     expect(result.completedTaskIds).toEqual([]);
-    expect(result.completedRecurringTaskIds).toEqual([]);
   });
 });

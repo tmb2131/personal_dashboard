@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { parseTodoistDue } from "@/lib/todoist-due";
 import {
   isNotionObjectNotFound,
   isRemovedInNotion,
   selectVanishedTodoPageIds,
   shouldCloseTodoistForRemovedPage,
+  todoistDueChange,
 } from "./link-sync-rules";
 
 describe("isRemovedInNotion", () => {
@@ -14,6 +16,53 @@ describe("isRemovedInNotion", () => {
 
   it("keeps a live page", () => {
     expect(isRemovedInNotion({ archived: false, ignore: false })).toBe(false);
+  });
+});
+
+describe("todoistDueChange", () => {
+  const MONDAY = "2026-08-03";
+  const FRIDAY = "2026-08-07";
+  const NONE = null;
+
+  /** A date as Todoist writes it: `2026-08-03`, or `2026-08-03T19:00:00` with a time. */
+  const wanted = (date: string | null) =>
+    date ? { value: parseTodoistDue({ date })!, isDatetime: date.includes("T") } : null;
+
+  function change(to: string | null, from: string | null, { repeats = false } = {}) {
+    const result = todoistDueChange(wanted(to), {
+      dueDate: parseTodoistDue({ date: from }),
+      dueIsRecurring: repeats,
+      raw: { due: from ? { date: from } : null },
+    });
+    if (!result) return "leave alone";
+    if (result.kind === "set") return `set ${result.isDatetime ? "a time" : "a day"}`;
+    if (result.kind === "move") return `move to ${result.dueDate} ${result.dueTime ?? "all day"}`;
+    return result.kind;
+  }
+
+  it("does nothing when the two already agree", () => {
+    expect(change(NONE, NONE)).toBe("leave alone");
+    expect(change(MONDAY, MONDAY)).toBe("leave alone");
+    expect(change(`${MONDAY}T19:00:00`, `${MONDAY}T19:00:00`)).toBe("leave alone");
+  });
+
+  it("keeps a time that Notion does not mention while the day is the same", () => {
+    expect(change(MONDAY, `${MONDAY}T19:00:00`)).toBe("leave alone");
+    expect(change(MONDAY, `${MONDAY}T19:00:00`, { repeats: true })).toBe("leave alone");
+  });
+
+  it("replaces the date of a one-off task", () => {
+    expect(change(FRIDAY, MONDAY)).toBe("set a day");
+    expect(change(`${MONDAY}T19:00:00`, MONDAY)).toBe("set a time");
+    expect(change(`${MONDAY}T20:00:00`, `${MONDAY}T19:00:00`)).toBe("set a time");
+    expect(change(NONE, MONDAY)).toBe("clear");
+  });
+
+  it("only ever moves a repeating task, since replacing its date ends the repeat", () => {
+    expect(change(FRIDAY, MONDAY, { repeats: true })).toBe(`move to ${FRIDAY} all day`);
+    expect(change(FRIDAY, `${MONDAY}T19:00:00`, { repeats: true })).toBe(`move to ${FRIDAY} 19:00`);
+    expect(change(`${FRIDAY}T08:30:00`, MONDAY, { repeats: true })).toBe(`move to ${FRIDAY} 08:30`);
+    expect(change(NONE, MONDAY, { repeats: true })).toBe("leave alone");
   });
 });
 

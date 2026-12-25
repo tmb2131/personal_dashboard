@@ -1,283 +1,125 @@
 "use client";
 
-import { type FormEvent, useState, useTransition } from "react";
+import { useRef, useState, useTransition, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import type { Project } from "@/lib/dashboard-data";
-import { cn } from "@/lib/utils";
-import {
-  createProjectSubtaskAction,
-  toggleTaskDoneAction,
-  updateTaskAction,
-} from "../actions";
+import { notionPageUrl } from "@/lib/links";
+import { bySoonest } from "@/lib/subtask-order";
+import { cn, quote } from "@/lib/utils";
+import { FIELD, LINK, MAIN_BUTTON } from "./controls";
+import { createProjectSubtaskAction } from "./server-actions";
+import { TaskRow } from "./task-row";
+import { showToast } from "./toasts";
 
-function toDateInputValue(d: Date): string {
-  const pad = (n: number) => n.toString().padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
+const EMPTY = { title: "", description: "", dueDate: "" };
 
-type Subtask = Project["subtasks"][number];
-
-const dateInputOf = (task: Subtask) => (task.date ? toDateInputValue(task.date) : "");
-
-function dueLabel(date: Date | null): string {
-  if (!date) return "No due date";
-  return date.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
-}
-
-export function ProjectSubtaskPlanner({
-  parentId,
-  subtasks,
-  className,
-}: {
-  parentId: string;
-  subtasks: Project["subtasks"];
-  className?: string;
-}) {
+/** The open sub-tasks of a project or trip, and a line to add one. */
+export function ProjectSubtaskPlanner({ project }: { project: Project }) {
   const router = useRouter();
-  const [taskPending, startTaskTransition] = useTransition();
-  const [newTitle, setNewTitle] = useState("");
-  const [newDescription, setNewDescription] = useState("");
-  const [newDueDate, setNewDueDate] = useState("");
-  const [taskError, setTaskError] = useState<string | null>(null);
-  /** The sub-task as it was when editing began, to tell what the user changed. */
-  const [editingTask, setEditingTask] = useState<Subtask | null>(null);
-  const [editingTitle, setEditingTitle] = useState("");
-  const [editingDescription, setEditingDescription] = useState("");
-  const [editingDueDate, setEditingDueDate] = useState("");
+  const [draft, setDraft] = useState(EMPTY);
+  const [error, setError] = useState<string | null>(null);
+  const [pending, startTransition] = useTransition();
+  const titleRef = useRef<HTMLInputElement>(null);
+  const edit = (change: Partial<typeof draft>) => setDraft((prev) => ({ ...prev, ...change }));
 
-  const handleAddSubtask = (e: FormEvent) => {
-    e.preventDefault();
-    const title = newTitle.trim();
-    if (!title) return;
-    setTaskError(null);
-    startTaskTransition(async () => {
+  const open = project.subtasks.filter((s) => !s.done).sort(bySoonest);
+
+  const add = (sent: typeof EMPTY) => {
+    setError(null);
+    startTransition(async () => {
       const result = await createProjectSubtaskAction({
-        notionParentPageId: parentId,
-        title,
-        description: newDescription,
-        dueDate: newDueDate || null,
+        notionParentPageId: project.id,
+        title: sent.title.trim(),
+        description: sent.description,
+        dueDate: sent.dueDate || null,
       });
-      if (!result.ok) {
-        setTaskError(result.error);
-        return;
-      }
-      setNewTitle("");
-      setNewDescription("");
-      setNewDueDate("");
-      router.refresh();
-    });
-  };
-
-  const beginEdit = (task: Subtask) => {
-    if (!task.notionPageId) return;
-    setEditingTask(task);
-    setEditingTitle(task.title);
-    setEditingDescription(task.description ?? "");
-    setEditingDueDate(dateInputOf(task));
-    setTaskError(null);
-  };
-
-  const saveEdit = () => {
-    const notionPageId = editingTask?.notionPageId;
-    if (!notionPageId || !editingTitle.trim()) return;
-    const descriptionChanged = editingDescription !== (editingTask.description ?? "");
-    const dueChanged = editingDueDate !== dateInputOf(editingTask);
-    setTaskError(null);
-    startTaskTransition(async () => {
-      const result = await updateTaskAction({
-        notionPageId,
-        todoistTaskId: editingTask.todoistTaskId,
-        title: editingTitle.trim(),
-        ...(descriptionChanged ? { description: editingDescription } : {}),
-        ...(dueChanged ? { dueDate: editingDueDate || null } : {}),
-      });
-      if (!result.ok) {
-        setTaskError(result.error);
-        return;
-      }
-      // After the await we're outside the transition: close the editor in a
-      // nested one with the refresh, or the old sub-task flashes back first.
-      startTaskTransition(() => {
-        setEditingTask(null);
-        setEditingTitle("");
-        setEditingDescription("");
-        setEditingDueDate("");
+      if (result.ok) {
         router.refresh();
-      });
+      } else if (titleRef.current?.value === "") {
+        setDraft(sent);
+        setError(result.error);
+      } else {
+        // The next one is in the field by now, or the project has been closed.
+        showToast({
+          tone: "error",
+          message: `Couldn't add ${quote(sent.title.trim())}. ${result.error}`,
+          action: { label: "Try again", run: () => add(sent) },
+        });
+      }
     });
   };
 
-  const toggleSubtaskDone = (task: Subtask) => {
-    if (!task.notionPageId && !task.todoistTaskId) return;
-    setTaskError(null);
-    startTaskTransition(async () => {
-      const result = await toggleTaskDoneAction({
-        notionPageId: task.notionPageId,
-        todoistTaskId: task.todoistTaskId,
-        done: !task.done,
-      });
-      if (!result.ok) {
-        setTaskError(result.error);
-        return;
-      }
-      router.refresh();
-    });
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!draft.title.trim()) return;
+    // Empty at once: the next one can be typed while this one is being saved.
+    setDraft(EMPTY);
+    titleRef.current?.focus();
+    add(draft);
   };
 
   return (
-    <div className={className}>
-      {subtasks.length === 0 ? (
-        <div className="pb-2 text-[12px] text-fg-subtle">No open sub-tasks.</div>
-      ) : (
-        <ul className="space-y-1 pb-2">
-          {subtasks.map((s) => {
-            const rowKey = s.notionPageId ?? s.key;
-            const isEditing = Boolean(
-              s.notionPageId && editingTask?.notionPageId === s.notionPageId,
-            );
-            return (
-              <li key={rowKey} className="rounded border border-border px-2.5 py-2">
-                {isEditing ? (
-                  <div className="space-y-1.5">
-                    <input
-                      value={editingTitle}
-                      onChange={(e) => setEditingTitle(e.target.value)}
-                      disabled={taskPending}
-                      className="h-7 w-full rounded border border-border bg-bg px-2 text-[12px] text-fg"
-                    />
-                    <textarea
-                      value={editingDescription}
-                      onChange={(e) => setEditingDescription(e.target.value)}
-                      placeholder="Description"
-                      disabled={taskPending}
-                      rows={2}
-                      className="w-full resize-none rounded border border-border bg-bg px-2 py-1 text-[12px] text-fg placeholder:text-fg-subtle"
-                    />
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="date"
-                        value={editingDueDate}
-                        onChange={(e) => setEditingDueDate(e.target.value)}
-                        disabled={taskPending}
-                        className="h-7 rounded border border-border bg-bg px-2 text-[11px] text-fg"
-                      />
-                      <button
-                        type="button"
-                        onClick={saveEdit}
-                        disabled={taskPending || !editingTitle.trim()}
-                        className="rounded border border-border bg-bg-elevated px-2 py-1 text-[11px] text-fg-muted hover:text-fg disabled:opacity-50"
-                      >
-                        Save
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingTask(null);
-                          setEditingTitle("");
-                          setEditingDescription("");
-                          setEditingDueDate("");
-                          setTaskError(null);
-                        }}
-                        disabled={taskPending}
-                        className="rounded border border-border bg-bg-elevated px-2 py-1 text-[11px] text-fg-muted hover:text-fg disabled:opacity-50"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => toggleSubtaskDone(s)}
-                        disabled={taskPending}
-                        aria-label={s.done ? "Mark not done" : "Mark done"}
-                        className={cn(
-                          "flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full border transition",
-                          s.done
-                            ? "border-fg bg-fg text-bg"
-                            : "border-border-strong hover:border-fg-muted",
-                          taskPending && "opacity-60",
-                        )}
-                      >
-                        {s.done && (
-                          <svg width="9" height="9" viewBox="0 0 9 9" fill="none">
-                            <path
-                              d="M1 4.5l2.5 2.5L8 1"
-                              stroke="currentColor"
-                              strokeWidth="1.6"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                            />
-                          </svg>
-                        )}
-                      </button>
-                      <span
-                        className={cn(
-                          "min-w-0 flex-1 truncate text-[12px]",
-                          s.done && "line-through text-fg-subtle",
-                        )}
-                      >
-                        {s.title}
-                      </span>
-                      <span className="shrink-0 text-[11px] text-fg-subtle">
-                        {dueLabel(s.date)}
-                      </span>
-                      {s.notionPageId && (
-                        <button
-                          type="button"
-                          onClick={() => beginEdit(s)}
-                          disabled={taskPending}
-                          className="shrink-0 rounded border border-border bg-bg-elevated px-1.5 py-0.5 text-[11px] text-fg-muted hover:text-fg disabled:opacity-50"
-                        >
-                          Edit
-                        </button>
-                      )}
-                    </div>
-                    {s.description && (
-                      <div className="truncate pl-6 text-[11px] text-fg-subtle">
-                        {s.description}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </li>
-            );
-          })}
+    <div className="mt-2 border-l border-border pl-4">
+      {open.length > 0 && (
+        <ul className="-mx-3">
+          {open.map((t) => (
+            <TaskRow key={t.key} t={t} showDay about="description" className="px-3 py-1.5" />
+          ))}
         </ul>
       )}
-      <form onSubmit={handleAddSubtask} className="flex flex-wrap items-center gap-1.5">
+      <form
+        onSubmit={submit}
+        onKeyDown={(e) => {
+          if (e.key !== "Escape") return;
+          e.preventDefault();
+          setDraft(EMPTY);
+          setError(null);
+        }}
+        className="mt-1 flex flex-wrap items-center gap-1.5"
+      >
         <input
-          value={newTitle}
-          onChange={(e) => setNewTitle(e.target.value)}
-          placeholder="Add sub-task title"
-          disabled={taskPending}
-          className="h-7 min-w-[12rem] flex-1 rounded border border-border bg-bg px-2 text-[12px] text-fg placeholder:text-fg-subtle"
+          ref={titleRef}
+          value={draft.title}
+          onChange={(e) => edit({ title: e.target.value })}
+          placeholder={open.length > 0 ? "Add a sub-task" : "No sub-tasks yet. Add one"}
+          aria-label={`New sub-task of ${project.title}`}
+          className={cn(FIELD, "h-8 min-w-[10rem] flex-1 px-2 text-[12px]")}
         />
-        <input
-          value={newDescription}
-          onChange={(e) => setNewDescription(e.target.value)}
-          placeholder="Description"
-          disabled={taskPending}
-          className="h-7 min-w-[12rem] flex-1 rounded border border-border bg-bg px-2 text-[12px] text-fg placeholder:text-fg-subtle"
-        />
-        <input
-          type="date"
-          value={newDueDate}
-          onChange={(e) => setNewDueDate(e.target.value)}
-          disabled={taskPending}
-          className="h-7 rounded border border-border bg-bg px-2 text-[11px] text-fg"
-        />
-        <button
-          type="submit"
-          disabled={taskPending || !newTitle.trim()}
-          className="rounded border border-border bg-bg-elevated px-2 py-1 text-[11px] text-fg-muted hover:text-fg disabled:opacity-50"
-        >
-          Add
-        </button>
+        {draft.title.trim() && (
+          <>
+            <input
+              type="date"
+              value={draft.dueDate}
+              onChange={(e) => edit({ dueDate: e.target.value })}
+              aria-label="Due date"
+              className={cn(FIELD, "h-8 px-2 text-[11px]")}
+            />
+            <span className="flex basis-full items-center gap-1.5">
+              <input
+                value={draft.description}
+                onChange={(e) => edit({ description: e.target.value })}
+                placeholder="Description"
+                aria-label="Description"
+                className={cn(FIELD, "h-8 min-w-0 flex-1 px-2 text-[12px]")}
+              />
+              <button type="submit" className={MAIN_BUTTON}>
+                Add
+              </button>
+            </span>
+          </>
+        )}
       </form>
-      {taskError && <div className="mt-1 text-[11px] text-danger">{taskError}</div>}
+      {pending && <p className="mt-1 text-[11px] text-fg-muted">Adding…</p>}
+      {error && (
+        <p role="alert" className="mt-1 text-[11px] text-danger">
+          {error}
+        </p>
+      )}
+      <p className="mt-1.5 text-[11px] text-fg-subtle">
+        <a href={notionPageUrl(project.id)} target="_blank" rel="noreferrer" className={LINK}>
+          Open in Notion
+        </a>
+      </p>
     </div>
   );
 }

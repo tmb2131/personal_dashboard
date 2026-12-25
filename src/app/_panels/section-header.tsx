@@ -1,112 +1,74 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import type { SourceKey } from "@/lib/dashboard-data";
-import { dotClassFor, formatAgo, freshnessFor } from "@/lib/freshness";
+import { formatAgo, isStale } from "@/lib/freshness";
 import { cn } from "@/lib/utils";
-import { useDashboardMeta } from "./dashboard-meta-context";
+import { useNow } from "./dashboard-clock";
 import { useSyncStatus } from "./sync-status-context";
 
 export function SectionHeader({
-  eyebrow,
   title,
+  detail,
   count,
-  source,
   sourceKey,
-  className,
   children,
 }: {
-  eyebrow: string;
   title: string;
-  count?: string | number;
-  source?: string;
-  sourceKey?: SourceKey;
-  className?: string;
-  children?: React.ReactNode;
+  /** What the section holds, where the title only says for when. */
+  detail?: string;
+  count: number;
+  /** Where its data comes from. Mentioned only when that is behind. */
+  sourceKey: SourceKey;
+  children?: ReactNode;
 }) {
   return (
-    <div
-      className={cn(
-        "flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 px-4 pt-5 pb-3 text-[11px] tracking-[0.14em] text-fg-subtle sm:px-5",
-        className,
-      )}
-    >
-      <div className="flex min-w-0 items-baseline gap-2">
-        <span className="uppercase">{eyebrow}</span>
-        {title && <span>·</span>}
-        <span className="uppercase text-fg">{title}</span>
-        {count !== undefined && count !== "" && (
-          <span className="ml-1.5 tabular-nums text-fg-muted normal-case tracking-normal">{count}</span>
+    // As high as its tallest control in every section, or the headings of two
+    // sections side by side are not on one line.
+    <div className="flex min-h-[50px] flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5 pt-4 pb-2 text-[11px] text-fg-subtle">
+      <h2 className="flex min-w-0 items-baseline gap-2 tracking-[0.14em] uppercase">
+        <span className={cn(!detail && "text-fg")}>{title}</span>
+        {detail && (
+          <>
+            <span aria-hidden>·</span>
+            <span className="text-fg">{detail}</span>
+          </>
         )}
-      </div>
-      <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-3 normal-case tracking-normal">
+        <span className="ml-1.5 tracking-normal text-fg-muted tabular-nums">{count}</span>
+      </h2>
+      <div className="flex min-w-0 flex-wrap items-center justify-end gap-3">
+        <SourceTrouble sourceKey={sourceKey} />
         {children}
-        {sourceKey ? (
-          <SourceFreshness label={source ?? sourceKey} sourceKey={sourceKey} />
-        ) : (
-          source && <span className="text-fg-subtle">{source}</span>
-        )}
       </div>
     </div>
   );
 }
 
-function SourceFreshness({
-  label,
-  sourceKey,
-}: {
-  label: string;
-  sourceKey: SourceKey;
-}) {
-  const meta = useDashboardMeta();
-  const { errorBySource, retryingBySource, retrySource, inFlight } = useSyncStatus();
-  const [now, setNow] = useState<Date>(() => new Date());
-
-  useEffect(() => {
-    const i = setInterval(() => setNow(new Date()), 30_000);
-    return () => clearInterval(i);
-  }, []);
-
-  const health = meta?.sources?.[sourceKey] ?? { lastSyncAt: null };
-  const error = errorBySource[sourceKey];
-  const retrying = retryingBySource[sourceKey] ?? false;
-  const freshness = freshnessFor(health, now);
-  const hasError = Boolean(error);
-  const dot = dotClassFor(freshness, hasError);
-  const ago = formatAgo(health.lastSyncAt, now);
-  const tooltip = hasError ? `${label}: ${error}` : `${label} · ${ago}`;
+/**
+ * Says so when what a section shows may be out of date, next to the data it is
+ * about. The header at the top of the page has the state of everything.
+ */
+function SourceTrouble({ sourceKey }: { sourceKey: SourceKey }) {
+  const { sources, retrySource } = useSyncStatus();
+  const now = useNow();
+  const source = sources.find((s) => s.key === sourceKey);
+  if (!source || (!source.error && !isStale(sourceKey, source.lastSyncAt, now))) return null;
 
   return (
     <span
-      title={tooltip}
-      className={cn(
-        "inline-flex items-center gap-1.5 text-fg-subtle",
-        hasError && "text-danger",
-      )}
+      title={source.error ?? undefined}
+      className={cn("inline-flex items-center gap-1.5", source.error ? "text-danger" : "text-warning")}
     >
-      <span
-        className={cn(
-          "h-1.5 w-1.5 rounded-full",
-          dot,
-          (inFlight || retrying) && "motion-safe:animate-pulse",
-        )}
-        aria-hidden="true"
-      />
-      <span>{label}</span>
-      {hasError ? (
-        <button
-          type="button"
-          onClick={() => void retrySource(sourceKey)}
-          disabled={retrying}
-          className="ml-0.5 underline decoration-dotted underline-offset-2 transition-colors duration-200 ease-out motion-reduce:duration-0 hover:text-fg disabled:opacity-50"
-        >
-          {retrying ? "retrying…" : "retry"}
-        </button>
-      ) : freshness === "stale" ? (
-        <span className="ml-0.5 text-warning tabular-nums">{ago}</span>
-      ) : freshness === "unknown" ? null : (
-        <span className="ml-0.5 tabular-nums">{ago}</span>
-      )}
+      <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-current" />
+      {source.label} {source.error ? "failed" : formatAgo(source.lastSyncAt, now)}
+      <button
+        type="button"
+        onClick={() => void retrySource(sourceKey)}
+        disabled={source.retrying}
+        className="tap-area underline decoration-dotted underline-offset-2 hover:text-fg disabled:opacity-50"
+      >
+        {source.retrying ? "retrying…" : "retry"}
+      </button>
     </span>
   );
 }

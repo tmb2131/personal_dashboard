@@ -1,28 +1,27 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { Subtask } from "@/lib/dashboard-data";
 import { cn } from "@/lib/utils";
+import { AddTaskRow } from "./add-task-row";
 import { useDashboardMeta } from "./dashboard-meta-context";
 import { dispatchShortcut, EmptyState } from "./empty-state";
+import { Chevron } from "./icons";
 import { SectionHeader } from "./section-header";
 import { TaskRow } from "./task-row";
-import { AddTaskRow } from "./add-task-row";
 import { useTodayRecurringTasksVisibility } from "./today-recurring-tasks-context";
 
 type SplitMode = "non-recurring" | "recurring";
 
+/** What is due today, and what is overdue. */
 export function TaskList({
   tasks,
-  overdueTasks = [],
-  notionProjectPicklist,
-  source = "todoist",
+  overdueTasks,
   splitMode,
 }: {
   tasks: Subtask[];
-  overdueTasks?: Subtask[];
-  notionProjectPicklist: { id: string; title: string }[];
-  source?: string;
+  overdueTasks: Subtask[];
+  /** The Today view gives the Recurring folder a list of its own beside this one. */
   splitMode?: SplitMode;
 }) {
   const {
@@ -32,228 +31,152 @@ export function TaskList({
     setShowTodayRecurringSection,
   } = useTodayRecurringTasksVisibility();
   const meta = useDashboardMeta();
-
-  const { visibleTasks, visibleOverdue, visibleDone } = useMemo(() => {
-    const byView = (list: Subtask[]) =>
-      splitMode === "non-recurring"
-        ? list.filter((t) => !t.hasRecurringTag)
-        : splitMode === "recurring"
-        ? list.filter((t) => t.hasRecurringTag)
-        : showRecurringTodayTasks
-        ? list
-        : list.filter((t) => !t.hasRecurringTag);
-    const inView = byView(tasks);
-    return {
-      visibleTasks: inView.filter((t) => !t.done),
-      visibleOverdue: byView(overdueTasks).filter((t) => !t.done),
-      visibleDone: inView.filter((t) => t.done),
-    };
-  }, [tasks, overdueTasks, showRecurringTodayTasks, splitMode]);
-
   const [showDone, setShowDone] = useState(false);
 
-  const total = visibleTasks.length + visibleOverdue.length;
-  const ratio = total.toString();
-  const isEmpty = total === 0;
-  // Open tasks regardless of the recurring view filter — distinguishes "nothing
-  // left to do" from "everything left is hidden by the current view".
-  const openAnywhere =
-    tasks.filter((t) => !t.done).length + overdueTasks.filter((t) => !t.done).length;
+  const isRecurringList = splitMode === "recurring";
+  const [recurringShown, setRecurringShown] =
+    splitMode === "non-recurring"
+      ? [showTodayRecurringSection, setShowTodayRecurringSection]
+      : [showRecurringTodayTasks, setShowRecurringTodayTasks];
 
-  const isRecurringMode = splitMode === "recurring";
-  const sectionId = isRecurringMode ? "today-recurring-tasks" : "today-tasks";
-  const sectionTitle = isRecurringMode ? "Recurring" : "Tasks";
-  const allClear =
-    !isRecurringMode && openAnywhere === 0 && (meta?.todayMeetingCount ?? 0) === 0;
+  const belongsHere = (t: Subtask) =>
+    splitMode
+      ? t.hasRecurringTag === isRecurringList
+      : showRecurringTodayTasks || !t.hasRecurringTag;
+  const allOpen = [...overdueTasks, ...tasks].filter((t) => !t.done);
+  const recurringCount = allOpen.filter((t) => t.hasRecurringTag).length;
+  const overdue = overdueTasks.filter((t) => !t.done && belongsHere(t));
+  const open = tasks.filter((t) => !t.done && belongsHere(t));
+  const done = tasks.filter((t) => t.done && belongsHere(t));
+  const isEmpty = overdue.length + open.length === 0;
 
-  const isTodayNonRecurring = splitMode === "non-recurring";
-  const toggleValue = isTodayNonRecurring ? showTodayRecurringSection : showRecurringTodayTasks;
-  const setToggle = isTodayNonRecurring ? setShowTodayRecurringSection : setShowRecurringTodayTasks;
-  const toggleCopy = isTodayNonRecurring
-    ? toggleValue
-      ? "Showing Recurring"
-      : "Hiding Recurring"
-    : toggleValue
-    ? "All tasks"
-    : "Excluding Recurring folder";
-  const toggleAriaLabel = isTodayNonRecurring
-    ? toggleValue
-      ? "Recurring section is visible. Switch to hide the Recurring section."
-      : "Recurring section is hidden. Switch to show the Recurring section."
-    : toggleValue
-    ? "Today list shows every task including Recurring folder tasks. Switch to exclude Recurring folder tasks."
-    : "Today list hides Recurring folder tasks. Switch to show all tasks.";
-  const toggleTitle = isTodayNonRecurring
-    ? toggleValue
-      ? "Showing Recurring section (toggle to hide)"
-      : "Recurring section hidden (toggle to show)"
-    : toggleValue
-    ? "Showing all tasks (toggle to hide Recurring folder tasks)"
-    : "Hiding Recurring folder tasks (toggle to show every task)";
+  const rows = (list: Subtask[]) => (
+    <ul>
+      {list.map((t) => (
+        <TaskRow key={t.key} t={t} />
+      ))}
+    </ul>
+  );
 
   return (
-    <section
-      id={sectionId}
-      data-task-section
-      className="border-t border-border scroll-mt-6"
-    >
+    <section data-task-section className="scroll-mt-6 border-t border-border">
       <SectionHeader
-        eyebrow="Today"
-        title={sectionTitle}
-        count={ratio}
-        source={source}
+        title="Today"
+        detail={isRecurringList ? "Recurring" : "Tasks"}
+        count={overdue.length + open.length}
         sourceKey="todoist"
       >
-        {!isRecurringMode && (
-          <div className="flex cursor-default select-none items-center gap-2 text-[11px] text-fg-muted">
-            <span className="max-w-[9rem] leading-snug normal-case tracking-normal">
-              {toggleCopy}
-            </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={toggleValue}
-              aria-label={toggleAriaLabel}
-              title={toggleTitle}
-              onClick={() => setToggle(!toggleValue)}
-              className="relative inline-flex h-5 w-[34px] shrink-0 rounded-full border border-border bg-bg transition-colors data-[state=on]:border-fg-muted/40 data-[state=on]:bg-bg-elevated"
-              data-state={toggleValue ? "on" : "off"}
-            >
-              <span
-                className="pointer-events-none absolute top-px left-px h-[18px] w-[18px] rounded-full bg-fg-muted/60 shadow transition-transform data-[state=on]:translate-x-[14px] data-[state=on]:bg-fg-muted"
-                data-state={toggleValue ? "on" : "off"}
-              />
-            </button>
-          </div>
+        {!isRecurringList && (recurringCount > 0 || recurringShown) && (
+          <RecurringSwitch
+            count={recurringCount}
+            on={recurringShown}
+            onChange={setRecurringShown}
+          />
         )}
       </SectionHeader>
 
-      {isEmpty ? (
-        isRecurringMode ? (
-          <EmptyState message="No recurring tasks for today." />
-        ) : openAnywhere === 0 && visibleDone.length > 0 ? (
-          <EmptyState message="All done for today." tone="positive" />
-        ) : openAnywhere === 0 ? (
-          allClear ? (
-            <EmptyState
-              message="All clear for today."
-              tone="positive"
-              cta={{
-                label: "Add something",
-                onClick: () => dispatchShortcut("new-task"),
-              }}
-            />
-          ) : (
-            <EmptyState
-              message="Quiet day."
-              cta={{
-                label: "Quick-add a task",
-                onClick: () => dispatchShortcut("new-task"),
-              }}
-            />
-          )
-        ) : (
-          <EmptyState
-            message="No open tasks in this view."
-            cta={
-              !toggleValue
-                ? {
-                    label: "Show recurring tasks",
-                    onClick: () => setToggle(true),
-                  }
-                : null
-            }
-          />
-        )
-      ) : (
+      {overdue.length > 0 && (
         <>
-          {visibleOverdue.length > 0 && (
-            <>
-              <div className="px-5 pt-1 text-[10px] font-medium uppercase tracking-[0.14em] text-danger">
-                Overdue
-              </div>
-              <ul>
-                {visibleOverdue.map((t) => (
-                  <TaskRow
-                    key={t.key}
-                    t={t}
-                    notionProjectPicklist={notionProjectPicklist}
-                    dueDisplay="time"
-                  />
-                ))}
-              </ul>
-              {visibleTasks.length > 0 && (
-                <div className="px-5 pt-1 text-[10px] font-medium uppercase tracking-[0.14em] text-fg-subtle">
-                  Today
-                </div>
-              )}
-            </>
-          )}
-          {visibleTasks.length > 0 && (
-            <ul>
-              {visibleTasks.map((t) => (
-                <TaskRow
-                  key={t.key}
-                  t={t}
-                  notionProjectPicklist={notionProjectPicklist}
-                  dueDisplay="time"
-                />
-              ))}
-            </ul>
-          )}
+          <GroupHeading className="text-danger">Overdue</GroupHeading>
+          {rows(overdue)}
+          {open.length > 0 && <GroupHeading>Today</GroupHeading>}
         </>
       )}
+      {open.length > 0 && rows(open)}
 
-      {visibleDone.length > 0 && (
-        <div className="px-5 pt-1">
+      {isEmpty &&
+        (isRecurringList ? (
+          <EmptyState message="No recurring tasks for today." />
+        ) : allOpen.length > 0 && !recurringShown ? (
+          <EmptyState
+            message="Only recurring tasks are left."
+            cta={{ label: "Show them", onClick: () => setRecurringShown(true) }}
+          />
+        ) : done.length > 0 ? (
+          <EmptyState message="All done for today." tone="positive" />
+        ) : (
+          <EmptyState
+            message={meta?.todayMeetingCount ? "Nothing due today." : "All clear for today."}
+            tone={meta?.todayMeetingCount ? "muted" : "positive"}
+            cta={{ label: "Add a task", onClick: () => dispatchShortcut("new-task") }}
+          />
+        ))}
+
+      {done.length > 0 && (
+        <>
           <button
             type="button"
             onClick={() => setShowDone((v) => !v)}
             aria-expanded={showDone}
-            className="inline-flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-fg-subtle transition-colors duration-200 ease-out motion-reduce:duration-0 hover:text-fg-muted"
+            className="tap-area mx-5 my-1 inline-flex items-center gap-1.5 text-[10px] font-medium tracking-[0.14em] text-fg-subtle uppercase transition-colors duration-200 ease-out hover:text-fg-muted motion-reduce:duration-0"
           >
-            <svg
-              aria-hidden
-              width="8"
-              height="8"
-              viewBox="0 0 8 8"
-              fill="none"
-              className={cn(
-                "transition-transform duration-200 ease-out motion-reduce:duration-0",
-                showDone && "rotate-90",
-              )}
-            >
-              <path
-                d="M2.5 1L6 4L2.5 7"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-            Done today · {visibleDone.length}
+            <Chevron open={showDone} className="h-2.5 w-2.5" />
+            Done today · {done.length}
           </button>
-        </div>
-      )}
-      {showDone && visibleDone.length > 0 && (
-        <ul>
-          {visibleDone.map((t) => (
-            <TaskRow
-              key={t.key}
-              t={t}
-              notionProjectPicklist={notionProjectPicklist}
-              dueDisplay="time"
-            />
-          ))}
-        </ul>
+          {showDone && rows(done)}
+        </>
       )}
 
-      {!isRecurringMode && (
-        <AddTaskRow
-          notionProjectPicklist={notionProjectPicklist}
-          autoOpen={tasks.length === 0 && overdueTasks.length === 0}
-        />
-      )}
+      {!isRecurringList && <AddTaskRow />}
     </section>
+  );
+}
+
+/** The name of a group of tasks within a list. */
+export function GroupHeading({
+  children,
+  className,
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <h3
+      className={cn(
+        "px-5 pt-1 text-[10px] font-medium tracking-[0.14em] text-fg-subtle uppercase",
+        className,
+      )}
+    >
+      {children}
+    </h3>
+  );
+}
+
+function RecurringSwitch({
+  count,
+  on,
+  onChange,
+}: {
+  count: number;
+  on: boolean;
+  onChange: (on: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      title="Tasks from the Recurring folder in Todoist"
+      onClick={() => onChange(!on)}
+      className="tap-area inline-flex items-center gap-2 text-fg-muted transition-colors duration-200 ease-out hover:text-fg motion-reduce:duration-0"
+    >
+      <span>
+        Recurring <span className="tabular-nums">{count}</span>
+      </span>
+      <span
+        aria-hidden
+        className={cn(
+          "relative h-4 w-7 rounded-full border transition-colors",
+          on ? "border-fg-muted bg-fg-muted" : "border-border-strong bg-bg",
+        )}
+      >
+        <span
+          className={cn(
+            "absolute top-0.5 left-0.5 h-2.5 w-2.5 rounded-full transition-transform motion-reduce:transition-none",
+            on ? "translate-x-3 bg-bg" : "bg-fg-subtle",
+          )}
+        />
+      </span>
+    </button>
   );
 }

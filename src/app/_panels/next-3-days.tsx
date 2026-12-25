@@ -1,156 +1,48 @@
 "use client";
 
 import { useState } from "react";
-import { formatTimeWithSuffix } from "@/lib/utils";
-import type { DayGroupedEvents } from "@/lib/dashboard-data";
+import type { DayEvent, DayGroupedEvents } from "@/lib/calendar-days";
+import type { CalendarOwner } from "@/lib/calendars";
+import { eventSpan, eventTimeOn, isOver } from "@/lib/event-times";
+import { googleCalendarDayUrl } from "@/lib/links";
+import { cn } from "@/lib/utils";
+import { LINK } from "./controls";
+import { useNow } from "./dashboard-clock";
 import { SectionCollapseControls } from "./section-collapse-controls";
 import { SectionHeader } from "./section-header";
 import { useSectionVisibility } from "./section-visibility-context";
 import { flagCodec, usePersistedState } from "./use-persisted-state";
 
-const GCAL_DAY_URL = "https://calendar.google.com/calendar/u/0/r/day";
+/** Named here and not taken from `calendars.ts`, which has the addresses with them. */
+const OWNERS: Record<CalendarOwner, { name: string; colour: string }> = {
+  thomas: { name: "Tom", colour: "#D98783" },
+  sriya: { name: "Sriya", colour: "#DCC35A" },
+};
 
-const OWNER_DOT = {
-  thomas: "#D98783",
-  sriya: "#DCC35A",
-} as const;
-
-function locationFor(e: DayGroupedEvents["events"][number]): string {
-  if (e.location) return e.location;
-  // Fall back to conferencing hint embedded in summary
-  return "";
-}
+/** How far a finger has to go for it to be a swipe, in px. */
+const SWIPE_DISTANCE = 40;
 
 export function Next3Days({ groups }: { groups: DayGroupedEvents[] }) {
   const { collapsed, hidden } = useSectionVisibility("next-3-days");
-  const canSwipe = groups.length > 1;
-  const swipeHintKey = "next3days-swipe-hint-dismissed";
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [touchStartX, setTouchStartX] = useState<number | null>(null);
   const [swipeHintDismissed, setSwipeHintDismissed] = usePersistedState(
-    swipeHintKey,
+    "next3days-swipe-hint-dismissed",
     false,
     flagCodec,
-  );
-  const showSwipeHint = canSwipe && !swipeHintDismissed;
-  const total = groups.reduce((n, g) => n + g.events.length, 0);
-  const selectedGroup = groups[selectedIndex] ?? groups[0];
-
-  const dismissSwipeHint = () => {
-    if (!showSwipeHint) return;
-    setSwipeHintDismissed(true);
-  };
-
-  const goToNext = () => {
-    setSelectedIndex((idx) => Math.min(idx + 1, groups.length - 1));
-    dismissSwipeHint();
-  };
-
-  const goToPrev = () => {
-    setSelectedIndex((idx) => Math.max(idx - 1, 0));
-    dismissSwipeHint();
-  };
-
-  const renderDayCard = (g: DayGroupedEvents) => (
-    <div
-      key={g.bucket.key}
-      className="rounded-md border border-border bg-bg-elevated px-2.5 py-2 transition-[box-shadow,border-color] duration-200 ease-out motion-reduce:duration-0 hover:border-border-strong hover:shadow-sm sm:px-3 sm:py-2.5"
-    >
-      <div className="mb-2 flex items-baseline gap-2">
-        <span className="text-[13px] font-medium">{g.bucket.label}</span>
-        <span className="font-serif italic text-[11px] text-fg-muted">{g.bucket.monthLabel}</span>
-        <span className="ml-auto text-[10px] tabular-nums text-fg-subtle">{g.events.length}</span>
-      </div>
-
-      {g.events.length === 0 ? (
-        <div className="flex items-baseline gap-2 text-[11px]">
-          <span className="font-serif italic text-fg-muted">Clear day.</span>
-          <a
-            href={GCAL_DAY_URL}
-            target="_blank"
-            rel="noreferrer"
-            className="text-fg-subtle underline decoration-dotted underline-offset-2 hover:text-fg"
-          >
-            Open Google Calendar →
-          </a>
-        </div>
-      ) : (
-        <ul className="space-y-1">
-          {g.events.map((e) => {
-            const start = e.start ? new Date(e.start) : null;
-            const loc = locationFor(e);
-            const href = e.meetingUrl ?? e.htmlLink;
-            const title = e.meetingUrl
-              ? `Join meeting · ${e.summary ?? ""}`
-              : e.htmlLink
-              ? `Open in Google Calendar · ${e.summary ?? ""}`
-              : e.summary ?? "";
-            const summaryNode = href ? (
-              <a
-                href={href}
-                target="_blank"
-                rel="noreferrer"
-                title={title}
-                className="min-w-0 flex-1 break-words underline-offset-2 hover:underline"
-              >
-                {e.summary ?? "(no title)"}
-                {e.meetingUrl && (
-                  <span aria-hidden className="ml-1 text-[10px] text-accent">↗</span>
-                )}
-              </a>
-            ) : (
-              <span className="min-w-0 flex-1 break-words">{e.summary ?? "(no title)"}</span>
-            );
-            return (
-              <li key={e.id} className="flex items-baseline gap-1.5 text-[12px]">
-                <span className="w-9 shrink-0 tabular-nums text-fg-muted">
-                  {start && !e.allDay ? formatTimeWithSuffix(start) : ""}
-                </span>
-                {summaryNode}
-                {loc && (
-                  <span className="hidden max-w-[8rem] shrink-0 truncate text-[10px] text-fg-subtle xl:inline">
-                    {loc}
-                  </span>
-                )}
-                {e.owner !== "other" && (
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    {(e.owner === "thomas" || e.owner === "both") && (
-                      <span
-                        aria-label="thomas.brosens@gmail.com"
-                        title="thomas.brosens@gmail.com"
-                        className="h-2 w-2 rounded-full"
-                        style={{ backgroundColor: OWNER_DOT.thomas }}
-                      />
-                    )}
-                    {(e.owner === "sriya" || e.owner === "both") && (
-                      <span
-                        aria-label="sriya.sundaresan@gmail.com"
-                        title="sriya.sundaresan@gmail.com"
-                        className="h-2 w-2 rounded-full"
-                        style={{ backgroundColor: OWNER_DOT.sriya }}
-                      />
-                    )}
-                  </span>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </div>
   );
 
   if (hidden) return null;
 
+  const total = groups.reduce((n, g) => n + g.events.length, 0);
+  const select = (index: number) => {
+    setSelectedIndex(Math.max(0, Math.min(index, groups.length - 1)));
+    if (!swipeHintDismissed) setSwipeHintDismissed(true);
+  };
+
   return (
-    <section id="next-3-days" className="border-t border-border scroll-mt-6">
-      <SectionHeader
-        eyebrow="Next 3 Days"
-        title=""
-        count={total}
-        source="google cal"
-        sourceKey="gcal"
-      >
+    <section className="sm:px-3">
+      <SectionHeader title="Next 3 Days" count={total} sourceKey="gcal">
         <SectionCollapseControls
           sectionId="next-3-days"
           bodyId="next-3-days-body"
@@ -159,56 +51,157 @@ export function Next3Days({ groups }: { groups: DayGroupedEvents[] }) {
       </SectionHeader>
 
       {!collapsed && (
-      <div id="next-3-days-body" className="px-4 pb-4 sm:px-5">
-        <div className="md:hidden">
-          <div className="mb-2.5 flex gap-1.5 overflow-x-auto pb-1">
-            {groups.map((g, idx) => (
-              <button
-                key={g.bucket.key}
-                type="button"
-                onClick={() => {
-                  setSelectedIndex(idx);
-                  dismissSwipeHint();
-                }}
-                className={`rounded-full border px-2.5 py-1 text-[11px] transition ${
-                  idx === selectedIndex
-                    ? "border-border-strong bg-bg-elevated text-fg"
-                    : "border-border bg-bg text-fg-muted"
-                }`}
-              >
-                {g.bucket.label} · {g.events.length}
-              </button>
+        <div id="next-3-days-body" className="px-5 pb-4">
+          <div className="md:hidden">
+            <div className="mb-2.5 flex gap-1.5">
+              {groups.map((g, index) => (
+                <button
+                  key={g.bucket.key}
+                  type="button"
+                  onClick={() => select(index)}
+                  aria-pressed={index === selectedIndex}
+                  className={cn(
+                    "tap-area rounded-full border px-2.5 py-1 text-[11px] whitespace-nowrap transition",
+                    index === selectedIndex
+                      ? "border-border-strong bg-bg-elevated text-fg"
+                      : "border-border bg-bg text-fg-muted",
+                  )}
+                >
+                  {g.bucket.label} · {g.events.length}
+                </button>
+              ))}
+            </div>
+            <div
+              className="touch-pan-y"
+              onTouchStart={(e) => setTouchStartX(e.touches[0]?.clientX ?? null)}
+              onTouchEnd={(e) => {
+                const endX = e.changedTouches[0]?.clientX;
+                setTouchStartX(null);
+                if (touchStartX === null || endX === undefined) return;
+                const distance = endX - touchStartX;
+                if (Math.abs(distance) < SWIPE_DISTANCE) return;
+                select(selectedIndex + (distance < 0 ? 1 : -1));
+              }}
+            >
+              {!swipeHintDismissed && (
+                <p className="mb-1 text-[10px] text-fg-subtle">Swipe left or right for another day</p>
+              )}
+              <DayCard {...(groups[selectedIndex] ?? groups[0])} />
+            </div>
+          </div>
+
+          <div className="hidden gap-3 pb-1 md:grid md:grid-cols-3">
+            {groups.map((g) => (
+              <DayCard key={g.bucket.key} {...g} />
             ))}
           </div>
-          <div
-            style={{ touchAction: "pan-y" }}
-            onTouchStart={(e) => {
-              if (!canSwipe) return;
-              setTouchStartX(e.touches[0]?.clientX ?? null);
-            }}
-            onTouchEnd={(e) => {
-              if (!canSwipe || touchStartX == null) return;
-              const endX = e.changedTouches[0]?.clientX ?? touchStartX;
-              const delta = endX - touchStartX;
-              if (Math.abs(delta) >= 40) {
-                if (delta < 0) goToNext();
-                else goToPrev();
-              }
-              setTouchStartX(null);
-            }}
-          >
-            {showSwipeHint ? (
-              <div className="mb-1 text-[10px] text-fg-subtle transition-opacity">Swipe left/right for next day</div>
-            ) : null}
-            {selectedGroup ? renderDayCard(selectedGroup) : null}
-          </div>
         </div>
-
-        <div className="hidden pb-1 md:block">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">{groups.map((g) => renderDayCard(g))}</div>
-        </div>
-      </div>
       )}
     </section>
+  );
+}
+
+function DayCard({ bucket, events }: DayGroupedEvents) {
+  const dayUrl = googleCalendarDayUrl(bucket.date);
+  return (
+    <div className="rounded-md border border-border bg-bg-elevated px-2.5 py-2 transition-[box-shadow,border-color] duration-200 ease-out hover:border-border-strong hover:shadow-sm motion-reduce:duration-0 sm:px-3 sm:py-2.5">
+      <div className="mb-2 flex items-baseline gap-2">
+        <h3 className="text-[13px] font-medium">
+          <a
+            href={dayUrl}
+            target="_blank"
+            rel="noreferrer"
+            title="Open this day in Google Calendar"
+            className="underline-offset-2 hover:underline"
+          >
+            {bucket.label}
+          </a>
+        </h3>
+        <span className="font-serif text-[11px] text-fg-muted italic">{bucket.monthLabel}</span>
+        <span className="ml-auto text-[10px] text-fg-subtle tabular-nums">{events.length}</span>
+      </div>
+
+      {events.length === 0 ? (
+        <p className="flex items-baseline gap-2 text-[11px]">
+          <span className="font-serif text-fg-muted italic">Clear day.</span>
+          <a href={dayUrl} target="_blank" rel="noreferrer" className={cn(LINK, "text-fg-subtle")}>
+            Open Google Calendar →
+          </a>
+        </p>
+      ) : (
+        <ul className="space-y-1 pointer-coarse:space-y-2.5">
+          {events.map((event) => (
+            <EventRow key={event.id} event={event} dayStart={bucket.date} />
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function EventRow({ event, dayStart }: { event: DayEvent; dayStart: Date }) {
+  const now = useNow();
+  const summary = event.summary ?? "(no title)";
+  const href = event.meetingUrl ?? event.htmlLink;
+  const about = [
+    summary,
+    eventSpan(event),
+    event.location,
+    event.meetingUrl ? "Click to join the call" : event.htmlLink && "Click to open it in Google Calendar",
+  ];
+
+  return (
+    <li
+      title={about.filter(Boolean).join("\n")}
+      className={cn(
+        "flex items-baseline gap-1.5 text-[12px]",
+        isOver(event, now) && "text-fg-subtle",
+      )}
+    >
+      <span
+        className={cn(
+          "min-w-11 shrink-0 tabular-nums",
+          isOver(event, now) ? "text-fg-subtle" : "text-fg-muted",
+        )}
+      >
+        {eventTimeOn(dayStart, event)}
+      </span>
+      {href ? (
+        <a
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          className="tap-area min-w-0 flex-1 break-words underline-offset-2 hover:underline"
+        >
+          {summary}
+          {event.meetingUrl && (
+            <span className="ml-1 text-[10px] text-accent">
+              ↗<span className="sr-only"> (join the call)</span>
+            </span>
+          )}
+        </a>
+      ) : (
+        <span className="min-w-0 flex-1 break-words">{summary}</span>
+      )}
+      {event.location && (
+        <span className="hidden max-w-[8rem] shrink-0 truncate text-[10px] text-fg-subtle xl:inline">
+          {event.location}
+        </span>
+      )}
+      {event.owners.length > 0 && (
+        <span className="flex shrink-0 items-center gap-1.5">
+          {event.owners.map((owner) => (
+            <span
+              key={owner}
+              role="img"
+              aria-label={OWNERS[owner].name}
+              title={OWNERS[owner].name}
+              className="h-2 w-2 rounded-full"
+              style={{ backgroundColor: OWNERS[owner].colour }}
+            />
+          ))}
+        </span>
+      )}
+    </li>
   );
 }

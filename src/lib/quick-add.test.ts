@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { extractPriority, extractProject, toTodoistApiPriority } from "./quick-add";
+import {
+  completeMention,
+  extractPriority,
+  extractProject,
+  suggestProjects,
+  toTodoistApiPriority,
+} from "./quick-add";
 
 describe("quick add parser", () => {
   it("extracts bracketed project mention", () => {
@@ -71,5 +77,50 @@ describe("extractPriority", () => {
   it("maps quick-add priorities onto the Todoist API's inverted scale", () => {
     expect(toTodoistApiPriority(1)).toBe(4);
     expect(toTodoistApiPriority(4)).toBe(1);
+  });
+});
+
+describe("suggestProjects", () => {
+  const PROJECTS = [
+    "Kitchen renovation",
+    "Tax return 2025/26",
+    "Launch the website",
+    "Learn Tamil",
+    "Mortgage & tax",
+  ].map((title) => ({ title }));
+  const suggested = (value: string) => suggestProjects(value, PROJECTS).map((p) => p.title);
+
+  it("puts titles that start with it first, then later words, then the rest", () => {
+    expect(suggested("Post the form @ta")).toEqual([
+      "Tax return 2025/26",
+      "Learn Tamil",
+      "Mortgage & tax",
+    ]);
+    expect(suggested("Call @web")).toEqual(["Launch the website"]);
+    expect(suggested("Call @ovation")).toEqual(["Kitchen renovation"]);
+  });
+
+  it("offers the first few for a bare @", () => {
+    const many = Array.from({ length: 30 }, (_, i) => ({ title: `Project ${i}` }));
+
+    expect(suggestProjects("Call the bank @", many)).toHaveLength(7);
+  });
+
+  it("offers nothing outside a mention, or once it is finished", () => {
+    expect(suggested("Post the form")).toEqual([]);
+    expect(suggested("Post the form @tax tomorrow")).toEqual([]);
+    expect(suggested("Post it @{Tax return 2025/26} ")).toEqual([]);
+    expect(suggested("Write to anna@ta")).toEqual([]);
+    expect(suggested("Post it @nothing-like-this")).toEqual([]);
+  });
+
+  it("completes the mention to one that is read back as that project", () => {
+    const value = completeMention("Post the form tomorrow @ta", "Tax return 2025/26");
+
+    expect(extractProject(value)).toEqual({
+      text: "Post the form tomorrow",
+      projectName: "Tax return 2025/26",
+    });
+    expect(suggested(value)).toEqual([]);
   });
 });

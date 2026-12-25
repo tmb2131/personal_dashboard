@@ -1,38 +1,38 @@
 "use client";
 
-import { useCallback, useEffect } from "react";
+import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { formatDateOnlyLocal, msUntilNextLocalMidnight } from "@/lib/date-utils";
+import { useReadClock } from "./dashboard-clock";
 
 /**
- * Re-renders the dashboard when the local date rolls over.
+ * Re-renders the dashboard when its day ends.
  *
  * Today / Overdue / Next 3 Days are bucketed server-side from the `now` of the
- * render that produced this payload, while the header and footer clocks tick on
- * their own. Without this, a tab left open overnight shows the new date above
- * yesterday's task buckets.
+ * render that produced this payload, while the header clock ticks on its own.
+ * Without this, a tab left open overnight shows the new date above yesterday's
+ * task buckets.
  */
 export function DayRolloverRefresh({ now }: { now: Date }) {
   const router = useRouter();
-  const renderedDayKey = formatDateOnlyLocal(new Date(now));
-
-  const refreshIfDayChanged = useCallback(() => {
-    if (document.visibilityState !== "visible") return;
-    if (formatDateOnlyLocal(new Date()) === renderedDayKey) return;
-    router.refresh();
-  }, [router, renderedDayKey]);
+  const readClock = useReadClock();
+  const renderedDayKey = formatDateOnlyLocal(now);
 
   useEffect(() => {
-    let timer: number | null = null;
+    let timer = 0;
 
+    const refreshIfDayChanged = () => {
+      if (document.visibilityState !== "visible") return;
+      if (formatDateOnlyLocal(readClock()) === renderedDayKey) return;
+      router.refresh();
+    };
     const armMidnightTimer = () => {
       timer = window.setTimeout(() => {
-        timer = null;
         refreshIfDayChanged();
         // Re-arm even when the refresh was skipped (hidden tab), so a tab that
         // stays open for several days keeps checking.
         armMidnightTimer();
-      }, msUntilNextLocalMidnight(new Date()));
+      }, msUntilNextLocalMidnight(readClock()));
     };
 
     // Background tabs throttle timers, so a tab woken from overnight sleep gets
@@ -42,10 +42,10 @@ export function DayRolloverRefresh({ now }: { now: Date }) {
     armMidnightTimer();
 
     return () => {
-      if (timer != null) window.clearTimeout(timer);
+      window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", refreshIfDayChanged);
     };
-  }, [refreshIfDayChanged]);
+  }, [router, readClock, renderedDayKey]);
 
   return null;
 }

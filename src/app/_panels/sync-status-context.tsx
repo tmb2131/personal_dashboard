@@ -9,182 +9,163 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { SourceKey } from "@/lib/dashboard-data";
+import type { DashboardMeta, SourceKey } from "@/lib/dashboard-data";
+import { askServer } from "./ask-server";
+import { useReadClock } from "./dashboard-clock";
 
-type SyncErrorBySource = Partial<Record<SourceKey, string>>;
-type SyncRetryBySource = Partial<Record<SourceKey, boolean>>;
+const SOURCES: readonly { key: SourceKey; label: string }[] = [
+  { key: "gcal", label: "Calendar" },
+  { key: "notion", label: "Notion" },
+  { key: "todoist", label: "Todoist" },
+];
 
-type SyncProviderResult = { ok?: boolean; error?: string };
-type SyncRunResponse = {
-  ok?: boolean;
-  error?: string;
-  notion?: SyncProviderResult;
-  todoist?: SyncProviderResult;
-  gcal?: SyncProviderResult;
+/** What a request found out about one source. */
+type SourceReport = {
+  /** Why it failed, or null when it didn't. */
+  error: string | null;
+  /** Whether it also brought our copy of that source up to date. */
+  synced: boolean;
+};
+type SourceReports = Partial<Record<SourceKey, SourceReport>>;
+
+export type SourceStatus = {
+  key: SourceKey;
+  label: string;
+  lastSyncAt: Date | null;
+  error: string | null;
+  retrying: boolean;
+};
+
+/** What a full sync came to, by the names that people know the sources by. */
+export type SyncOutcome = {
+  worked: string[];
+  failed: { label: string; error: string }[];
 };
 
 type SyncStatusValue = {
   inFlight: boolean;
-  errorBySource: SyncErrorBySource;
-  retryingBySource: SyncRetryBySource;
+  sources: SourceStatus[];
   beginSync: () => void;
-  endSync: (errors?: SyncErrorBySource) => void;
-  clearError: (source: SourceKey) => void;
+  endSync: (reports?: SourceReports) => void;
+  /** Sync everything now. Null when signed out, which has a notice of its own. */
+  syncAll: () => Promise<SyncOutcome | null>;
   retrySource: (source: SourceKey) => Promise<void>;
 };
 
 const SyncStatusContext = createContext<SyncStatusValue | null>(null);
 
-const ALL_SOURCES: SourceKey[] = ["notion", "todoist", "gcal"];
+type FullSyncReply = Partial<Record<SourceKey, { ok?: boolean; error?: string }>>;
 
-const FULL_SYNC_ENDPOINT = "/api/sync/run";
-
-/** Notion is written by webhook and has no single-source pull route, so a
- *  Notion retry falls back to the full run. */
-const SOURCE_SYNC_ENDPOINT: Record<SourceKey, string> = {
-  notion: FULL_SYNC_ENDPOINT,
-  todoist: "/api/sync/todoist",
-  gcal: "/api/sync/gcal",
-};
-
-export function SyncStatusProvider({ children }: { children: ReactNode }) {
+export function SyncStatusProvider({
+  sources: loaded,
+  children,
+}: {
+  /** When each source was last synced, as far as the server knew when it drew the page. */
+  sources: DashboardMeta["sources"];
+  children: ReactNode;
+}) {
   const router = useRouter();
+  const readClock = useReadClock();
   const [inFlightCount, setInFlightCount] = useState(0);
-  const [errorBySource, setErrorBySource] = useState<SyncErrorBySource>({});
-  const [retryingBySource, setRetryingBySource] = useState<SyncRetryBySource>({});
+  const [errors, setErrors] = useState<Partial<Record<SourceKey, string>>>({});
+  // A sync that finds nothing new doesn't redraw the page, so its time is noted
+  // here. Going by the page alone, a quiet hour looked like an hour without sync.
+  const [syncedAt, setSyncedAt] = useState<Partial<Record<SourceKey, Date>>>({});
+  const [retrying, setRetrying] = useState<Partial<Record<SourceKey, boolean>>>({});
 
   const beginSync = useCallback(() => {
     setInFlightCount((n) => n + 1);
   }, []);
 
-  const endSync = useCallback((errors?: SyncErrorBySource) => {
-    setInFlightCount((n) => Math.max(0, n - 1));
-    if (errors) {
-      setErrorBySource((prev) => {
-        const next: SyncErrorBySource = { ...prev };
-        for (const k of ALL_SOURCES) {
-          if (errors[k] === undefined) continue;
-          if (errors[k] === null || errors[k] === "") {
-            delete next[k];
-          } else {
-            next[k] = errors[k]!;
-          }
-        }
-        return next;
-      });
-    }
-  }, []);
+  const endSync = useCallback(
+    (reports: SourceReports = {}) => {
+      const now = readClock();
+      const failed: typeof errors = {};
+      const synced: typeof syncedAt = {};
+      for (const { key } of SOURCES) {
+        const report = reports[key];
+        if (!report) continue;
+        failed[key] = report.error ?? undefined;
+        if (report.synced) synced[key] = now;
+      }
+      setInFlightCount((n) => Math.max(0, n - 1));
+      setErrors((prev) => ({ ...prev, ...failed }));
+      setSyncedAt((prev) => ({ ...prev, ...synced }));
+    },
+    [readClock],
+  );
 
-  const clearError = useCallback((source: SourceKey) => {
-    setErrorBySource((prev) => {
-      if (!(source in prev)) return prev;
-      const next = { ...prev };
-      delete next[source];
-      return next;
-    });
-  }, []);
+  const syncAll = useCallback(async (): Promise<SyncOutcome | null> => {
+    beginSync();
+    const { body, error, signedOut } = await askServer<FullSyncReply>("/api/sync/run");
+    if (signedOut) {
+      endSync();
+      return null;
+    }
+    // Each source reports for itself. Without its report the whole request
+    // failed, and the reason for that goes for all of them.
+    const reports: SourceReports = {};
+    const outcome: SyncOutcome = { worked: [], failed: [] };
+    for (const { key, label } of SOURCES) {
+      const result = body[key];
+      const problem = result
+        ? result.ok === false
+          ? (result.error ?? "it didn't say why")
+          : null
+        : (error ?? "it didn't answer");
+      reports[key] = { error: problem, synced: problem === null };
+      if (problem === null) outcome.worked.push(label);
+      else outcome.failed.push({ label, error: problem });
+    }
+    endSync(reports);
+    if (outcome.worked.length > 0) router.refresh();
+    return outcome;
+  }, [router, beginSync, endSync]);
 
   const retrySource = useCallback(
     async (source: SourceKey) => {
-      setRetryingBySource((prev) => ({ ...prev, [source]: true }));
-      setInFlightCount((n) => n + 1);
-      try {
-        // Retry just the failed provider where a dedicated route exists. Notion
-        // has no single-source endpoint, so it still needs the full run.
-        const endpoint = SOURCE_SYNC_ENDPOINT[source];
-        const res = await fetch(endpoint, { method: "POST" });
-        const body = (await res.json().catch(() => ({}))) as SyncRunResponse &
-          SyncProviderResult;
-
-        if (endpoint === FULL_SYNC_ENDPOINT) {
-          const nextErrors: SyncErrorBySource = {
-            notion:
-              body.notion?.ok === false
-                ? body.notion.error ?? "Notion sync failed"
-                : "",
-            todoist:
-              body.todoist?.ok === false
-                ? body.todoist.error ?? "Todoist sync failed"
-                : "",
-            gcal:
-              body.gcal?.ok === false
-                ? body.gcal.error ?? "Calendar sync failed"
-                : "",
-          };
-          setErrorBySource((prev) => {
-            const next: SyncErrorBySource = { ...prev };
-            for (const k of ALL_SOURCES) {
-              if (nextErrors[k] === "") {
-                delete next[k];
-              } else if (nextErrors[k]) {
-                next[k] = nextErrors[k]!;
-              }
-            }
-            return next;
-          });
-        } else {
-          const failed = !res.ok || body.ok === false;
-          setErrorBySource((prev) => {
-            const next: SyncErrorBySource = { ...prev };
-            if (failed) next[source] = body.error ?? `HTTP ${res.status}`;
-            else delete next[source];
-            return next;
-          });
-        }
-        router.refresh();
-      } catch (e) {
-        setErrorBySource((prev) => ({
-          ...prev,
-          [source]: (e as Error)?.message ?? "Network error",
-        }));
-      } finally {
-        setRetryingBySource((prev) => {
-          const next = { ...prev };
-          delete next[source];
-          return next;
-        });
-        setInFlightCount((n) => Math.max(0, n - 1));
+      setRetrying((prev) => ({ ...prev, [source]: true }));
+      if (source === "notion") {
+        // Notion announces its changes and has no route of its own to pull from.
+        await syncAll();
+      } else {
+        beginSync();
+        const { error, signedOut } = await askServer(`/api/sync/${source}`);
+        endSync(signedOut ? {} : { [source]: { error, synced: error === null } });
+        if (error === null) router.refresh();
       }
+      setRetrying((prev) => ({ ...prev, [source]: false }));
     },
-    [router],
+    [router, syncAll, beginSync, endSync],
   );
 
   const value = useMemo<SyncStatusValue>(
     () => ({
       inFlight: inFlightCount > 0,
-      errorBySource,
-      retryingBySource,
+      sources: SOURCES.map(({ key, label }) => ({
+        key,
+        label,
+        lastSyncAt: newest([loaded[key].lastSyncAt, syncedAt[key] ?? null]),
+        error: errors[key] ?? null,
+        retrying: retrying[key] ?? false,
+      })),
       beginSync,
       endSync,
-      clearError,
+      syncAll,
       retrySource,
     }),
-    [
-      inFlightCount,
-      errorBySource,
-      retryingBySource,
-      beginSync,
-      endSync,
-      clearError,
-      retrySource,
-    ],
+    [inFlightCount, loaded, syncedAt, errors, retrying, beginSync, endSync, syncAll, retrySource],
   );
 
   return <SyncStatusContext.Provider value={value}>{children}</SyncStatusContext.Provider>;
 }
 
+export function newest(dates: (Date | null)[]): Date | null {
+  return dates.reduce((a, b) => (b && (!a || b > a) ? b : a), null);
+}
+
 export function useSyncStatus(): SyncStatusValue {
   const ctx = useContext(SyncStatusContext);
-  if (!ctx) {
-    return {
-      inFlight: false,
-      errorBySource: {},
-      retryingBySource: {},
-      beginSync: () => {},
-      endSync: () => {},
-      clearError: () => {},
-      retrySource: async () => {},
-    };
-  }
+  if (!ctx) throw new Error("useSyncStatus must be used within a SyncStatusProvider");
   return ctx;
 }

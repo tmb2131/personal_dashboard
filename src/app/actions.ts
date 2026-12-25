@@ -1,6 +1,5 @@
 "use server";
 
-import * as chrono from "chrono-node";
 import { TodoistApi } from "@doist/todoist-api-typescript";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { auth } from "@/lib/auth";
@@ -12,6 +11,7 @@ import {
 } from "@/lib/date-utils";
 import { db, schema } from "@/lib/db";
 import { extractPriority, extractProject, toTodoistApiPriority } from "@/lib/quick-add";
+import { extractDue } from "@/lib/quick-add-due";
 import { SIGNED_OUT } from "@/lib/signed-out";
 import {
   formatHHMM,
@@ -93,16 +93,7 @@ export async function quickAddAction(
   const { text, priority } = extractPriority(textAfterProject);
   if (!text) return { ok: false, error: "Empty task" };
 
-  // chrono-node parses dates from natural language. We strip the matched date span
-  // so the task content stays clean ("reply to investor" rather than "reply to investor tomorrow 9am").
-  const parsed = chrono.parse(text, new Date(), { forwardDate: true })[0];
-  const dueDate = parsed?.start.date() ?? null;
-  // "In 2 hours" comes back to the millisecond. Whole minutes are all the two apps show.
-  dueDate?.setSeconds(0, 0);
-  const dueHasTime = parsed?.start.isCertain("hour") === true;
-  const content = parsed
-    ? (text.slice(0, parsed.index) + text.slice(parsed.index + parsed.text.length)).replace(/\s+/g, " ").trim()
-    : text;
+  const { text: content, due: dueDate, hasTime: dueHasTime } = extractDue(text, new Date());
   if (!content) return { ok: false, error: "That is only a date. What is the task?" };
 
   const notionProjectPageId = opts?.notionProjectPageId?.trim() || null;
@@ -176,7 +167,7 @@ export async function quickAddAction(
 
     const summary = [`Added to ${destination}`];
     if (dueDate) {
-      const day = formatRelativeDay(dueDate);
+      const day = formatRelativeDay(dueDate, new Date());
       summary.push(dueHasTime ? `${day} ${formatTimeWithSuffix(dueDate)}` : day);
     }
     if (priority) summary.push(`p${priority}`);
@@ -490,24 +481,6 @@ export async function pushNotionTaskToTodoistAction(notionPageId: string): Promi
   if (!process.env.TODOIST_TOKEN) return { ok: false, error: "TODOIST_TOKEN missing" };
   try {
     await pushNotionPageToTodoist(notionPageId);
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: (e as Error).message };
-  }
-}
-
-export async function pushTodoistTaskToNotionAction(args: {
-  todoistTaskId: string;
-  notionParentPageId: string;
-}): Promise<CrossPostResult> {
-  const session = await auth();
-  if (!session) return { ok: false, error: SIGNED_OUT };
-  if (!args.todoistTaskId || !args.notionParentPageId) {
-    return { ok: false, error: "Missing task or parent" };
-  }
-  if (!process.env.NOTION_TOKEN) return { ok: false, error: "NOTION_TOKEN missing" };
-  try {
-    await pushTodoistTaskToNotion(args.todoistTaskId, args.notionParentPageId);
     return { ok: true };
   } catch (e) {
     return { ok: false, error: (e as Error).message };

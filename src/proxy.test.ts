@@ -90,7 +90,7 @@ describe("proxy sign-in gate", () => {
   // dashboard took a session that had ended for a sync with nothing new.
   it("tells code that it is signed out, rather than showing it the sign-in page", () => {
     expectRefusal(visit("/api/sync/todoist", null));
-    expectRefusal(visit("/api/sync/notion-version", null));
+    expectRefusal(visit("/api/sync/version", null));
   });
 
   it("gives a change from a signed-out page an answer that the page can show", async () => {

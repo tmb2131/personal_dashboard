@@ -54,7 +54,9 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       return token;
     },
   },
-  pages: { signIn: "/sign-in" },
+  // Without a page for errors, someone who picks the wrong Google account ends up
+  // on one of Auth.js's own.
+  pages: { signIn: "/sign-in", error: "/sign-in" },
 });
 
 /**

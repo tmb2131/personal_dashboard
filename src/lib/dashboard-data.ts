@@ -1,14 +1,22 @@
-import { db, notionCategoryColumns, notionPageColumns, schema } from "@/lib/db";
-import { and, asc, eq, gte, lte } from "drizzle-orm";
+import { and, eq, gt, gte, lte, or } from "drizzle-orm";
 import type { InferSelectModel } from "drizzle-orm";
-import { bucketKey, isTravelEventsCategory, makeDayBuckets, type DayBucket } from "@/lib/utils";
-import { extractMeetingUrl } from "@/lib/meeting-url";
+import { eventsByDay, type DayGroupedEvents } from "@/lib/calendar-days";
+import {
+  db,
+  notionCategoryColumns,
+  notionPageColumns,
+  schema,
+  todoistTaskColumns,
+} from "@/lib/db";
+import { bySoonest, dueSortMs, nextSubtask } from "@/lib/subtask-order";
+import { isTravelEventsCategory, makeDayBuckets } from "@/lib/utils";
+import { localTimeZone } from "@/lib/wall-clock";
 import {
   parseTodoistDue,
   todoistDueHasTime as todoistDueHasTimeOf,
   type TodoistDueLike,
 } from "@/lib/todoist-due";
-import { getNotionDataVersion } from "@/lib/sync/data-version";
+import { getDataVersion } from "@/lib/sync/data-version";
 import { pairFieldsFromNotion, pairFieldsFromTodoist, pickPairDate } from "@/lib/sync/mappings";
 import {
   collectRecurringProjectIds,
@@ -16,7 +24,6 @@ import {
   TODOIST_INBOX_PROJECT_NAME,
 } from "@/lib/sync/todoist-projects";
 
-export type CalendarEvent = InferSelectModel<typeof schema.gcalEvents>;
 // `raw` is excluded: it is never read, and fetching it on every render was the
 // bulk of this project's Neon transfer. See `notionPageColumns` in lib/db.
 export type NotionPage = Omit<InferSelectModel<typeof schema.notionPages>, "raw">;
@@ -24,30 +31,6 @@ export type NotionCategory = Omit<InferSelectModel<typeof schema.notionCategorie
 export type TodoistTask = InferSelectModel<typeof schema.todoistTasks>;
 export type TodoistProject = InferSelectModel<typeof schema.todoistProjects>;
 export type TaskLink = InferSelectModel<typeof schema.taskLinks>;
-
-export type Next3DaysOwner = "thomas" | "sriya" | "both" | "other";
-
-export type Next3DaysEvent = {
-  /**
-   * Panel display identity for React keys.
-   * Duplicates across calendars are collapsed into a single row.
-   */
-  id: string;
-  owner: Next3DaysOwner;
-  ownerLabel: string;
-  /**
-   * Lowercased calendar IDs that contributed to this row.
-   * Useful if the same signature appears in more than one calendar.
-   */
-  calendarIds: string[];
-  summary: CalendarEvent["summary"];
-  location: CalendarEvent["location"];
-  start: CalendarEvent["start"];
-  end: CalendarEvent["end"];
-  allDay: CalendarEvent["allDay"];
-  meetingUrl: string | null;
-  htmlLink: string | null;
-};
 
 export type Subtask = {
   key: string;
@@ -62,18 +45,18 @@ export type Subtask = {
   notionPageId: string | null;
   todoistTaskId: string | null;
   inProgress: boolean;
-  // For tasks shown directly under TODAY · TASKS we need the project context
+  /** The Notion project it is filed under, if any */
   projectId: string | null;
   projectTitle: string | null;
+  /** That project's category or, for a task that only Todoist has, its project there */
   categoryTitle: string | null;
-  estimateMinutes: number | null;
   /** Todoist task from the Recurring project folder; hidden from Today by default, reveal via toggle */
   hasRecurringTag: boolean;
   /**
-   * Todoist's actual repeat rule ("every day at 7pm"). Distinct from
-   * `hasRecurringTag`, which is only about the project folder. Writing a plain
-   * due date/datetime to one of these wipes the rule, so the UI keeps their due
-   * time read-only.
+   * Whether it has a repeat rule in Todoist ("every day at 7pm"). Distinct from
+   * `hasRecurringTag`, which is only about the project folder. A new date moves
+   * just the next occurrence, and the time belongs to the rule, so the lists
+   * don't offer to change that.
    */
   dueIsRecurring: boolean;
   /**
@@ -129,11 +112,6 @@ export type CategoryGroup = {
   openSubtasks: number;
 };
 
-export type DayGroupedEvents = {
-  bucket: DayBucket;
-  events: Next3DaysEvent[];
-};
-
 export type SourceKey = "notion" | "todoist" | "gcal";
 
 export type SourceHealth = {
@@ -149,6 +127,7 @@ export type DashboardMeta = {
   overdueOpenCount: number;
   /** Open overdue Recurring project-folder tasks (add to hero count when toggle is on) */
   overdueOpenRecurringCount: number;
+  /** Events today that have a time; a birthday is no meeting */
   todayMeetingCount: number;
   nextEvent: { summary: string; start: Date } | null;
   sources: Record<SourceKey, SourceHealth>;
@@ -156,8 +135,8 @@ export type DashboardMeta = {
 
 export type DashboardData = {
   now: Date;
-  events: CalendarEvent[];
-  todayEvents: CalendarEvent[];
+  /** The clock the dates here are meant for; see `@/lib/wall-clock`. */
+  timeZone: string;
   todayTasks: Subtask[];
   /** Open tasks whose date is in the past, oldest first */
   overdueTasks: Subtask[];
@@ -175,9 +154,8 @@ export type DashboardData = {
   datelessTrips: Project[];
   lifeAreas: Project[];
   meta: DashboardMeta;
-  lastSyncAt: Date | null;
-  /** Newest Notion `updated_at` in epoch ms; open tabs poll for a higher value. */
-  notionDataVersion: number | null;
+  /** What `getDataVersion` said. An open page redraws once it says something else. */
+  dataVersion: string;
   isEmpty: boolean;
 };
 
@@ -197,21 +175,8 @@ function addDays(d: Date, n: number) {
   return x;
 }
 
-function sameDay(a: Date, b: Date) {
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
-}
-
 function dateInRange(date: Date | null, start: Date, end: Date) {
   return Boolean(date && date >= start && date <= end);
-}
-
-/** Undated tasks sort last. */
-function dateSortMs(date: Date | null): number {
-  return date?.getTime() ?? Number.MAX_SAFE_INTEGER;
 }
 
 function normalizedTitle(title: string | null | undefined): string | null {
@@ -252,33 +217,23 @@ function todoistPriorityToNotion(priority: number): NotionPage["priority"] | nul
   return priority === 4 ? "High" : priority === 3 ? "Medium" : priority === 2 ? "Low" : null;
 }
 
-/**
- * Due timestamp for the open sub-item treated as "next step" in the Projects panel
- * (in-progress first, then soonest date). Projects with no dated next step sort last.
- */
-function nextStepSubtaskDueMs(p: Project): number {
-  const open = p.subtasks.filter((s) => !s.done);
-  if (open.length === 0) return Number.MAX_SAFE_INTEGER;
+const PRIORITIES = ["High", "Medium", "Low"];
 
-  const sorted = [...open].sort((a, b) => {
-    if (a.inProgress !== b.inProgress) return a.inProgress ? -1 : 1;
-    const at = dateSortMs(a.date);
-    const bt = dateSortMs(b.date);
-    if (at !== bt) return at - bt;
-    return a.title.localeCompare(b.title);
-  });
+function priorityRank({ priority }: Subtask): number {
+  return priority ? PRIORITIES.indexOf(priority) : PRIORITIES.length;
+}
 
-  if (p.keyNextStep) {
-    const match = sorted.find((s) => s.title === p.keyNextStep);
-    if (match?.date) return match.date.getTime();
-  }
-
-  return dateSortMs(sorted[0].date);
+/** When the next step of a project is due: of the one named in Notion, if it is a sub-task. */
+function nextStepDueMs(p: Project): number {
+  const named = p.keyNextStep
+    ? p.subtasks.find((s) => !s.done && s.date && s.title === p.keyNextStep)
+    : undefined;
+  return dueSortMs((named ?? nextSubtask(p.subtasks))?.date ?? null);
 }
 
 function sortProjectsByNextStepDue(a: Project, b: Project): number {
-  const at = nextStepSubtaskDueMs(a);
-  const bt = nextStepSubtaskDueMs(b);
+  const at = nextStepDueMs(a);
+  const bt = nextStepDueMs(b);
   if (at !== bt) return at - bt;
   const ad = a.daysSinceUpdate ?? 999;
   const bd = b.daysSinceUpdate ?? 999;
@@ -293,6 +248,9 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
   const next7DaysEnd = endOfDay(addDays(now, 7));
   const horizon = endOfDay(addDays(now, 2));
 
+  // Read first. A change that lands in between then costs one redraw too many. The
+  // other way round, this would already count it, and the page would never show it.
+  const dataVersion = await getDataVersion();
   const [
     events,
     pages,
@@ -301,23 +259,26 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
     links,
     todoistProjects,
     syncRows,
-    notionDataVersion,
   ] = await Promise.all([
+    // Everything that touches the coming days, so also what began before them.
     db
       .select()
       .from(schema.gcalEvents)
-      .where(and(gte(schema.gcalEvents.start, todayStart), lte(schema.gcalEvents.start, horizon)))
-      .orderBy(asc(schema.gcalEvents.start)),
+      .where(
+        and(
+          lte(schema.gcalEvents.start, horizon),
+          or(gte(schema.gcalEvents.start, todayStart), gt(schema.gcalEvents.end, todayStart)),
+        ),
+      ),
     db
       .select(notionPageColumns)
       .from(schema.notionPages)
       .where(eq(schema.notionPages.archived, false)),
     db.select(notionCategoryColumns).from(schema.notionCategories),
-    db.select().from(schema.todoistTasks),
+    db.select(todoistTaskColumns).from(schema.todoistTasks),
     db.select().from(schema.taskLinks),
     db.select().from(schema.todoistProjects),
     db.select().from(schema.syncState),
-    getNotionDataVersion(),
   ]);
   // Whichever ran most recently. `lastIncrementalAt ?? lastFullSyncAt` would
   // pin a source to an old incremental timestamp forever, because the window
@@ -329,11 +290,6 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
       ? new Date(Math.max(...stamps.map((d) => d.getTime())))
       : null;
   };
-
-  const lastSyncAt = syncRows
-    .map(latestSyncOf)
-    .filter((d): d is Date => Boolean(d))
-    .sort((a, b) => b.getTime() - a.getTime())[0] ?? null;
 
   function pickSyncFor(predicate: (source: string) => boolean): Date | null {
     return (
@@ -358,6 +314,7 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
   const linkByNotion = new Map(links.map((l) => [l.notionPageId, l]));
   const linkByTodoist = new Map(links.map((l) => [l.todoistTaskId, l]));
   const pageById = new Map(pages.map((p) => [p.id, p]));
+  const taskById = new Map(tasks.map((t) => [t.id, t]));
 
   function overdueDaysFor(date: Date | null): number | null {
     if (!date || date.getTime() >= todayStart.getTime()) return null;
@@ -384,7 +341,7 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
 
   function notionToSubtask(p: NotionPage, parentProject: NotionPage | undefined): Subtask {
     const link = linkByNotion.get(p.id);
-    const matched = link ? tasks.find((t) => t.id === link.todoistTaskId) : undefined;
+    const matched = link ? taskById.get(link.todoistTaskId) : undefined;
     const cat = parentProject?.categoryId
       ? categoryById.get(parentProject.categoryId)
       : p.categoryId
@@ -411,11 +368,38 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
       projectId: parentProject?.id ?? null,
       projectTitle: parentProject?.title ?? null,
       categoryTitle: cat?.title ?? null,
-      estimateMinutes: null,
       hasRecurringTag: isRecurringProjectTask(matched?.projectId),
       dueIsRecurring: Boolean(matched?.dueIsRecurring),
       overdueDays: overdueDaysFor(date),
       updatedAt: p.updatedAt ?? null,
+    };
+  }
+
+  /** A task as Todoist has it, for one that no Notion sub-task stands for. */
+  function todoistToSubtask(t: TodoistTask): Subtask {
+    const link = linkByTodoist.get(t.id);
+    const parentId = link ? pageById.get(link.notionPageId)?.parentId : null;
+    const date = todoistDueDate(t);
+    return {
+      key: `t:${t.id}`,
+      title: t.content,
+      description: t.description ?? null,
+      status: t.checked ? "Done" : "Not started",
+      done: t.checked,
+      date,
+      dateHasTime: todoistDueHasTime(t),
+      priority: todoistPriorityToNotion(t.priority),
+      source: link ? "both" : "todoist",
+      notionPageId: link?.notionPageId ?? null,
+      todoistTaskId: t.id,
+      inProgress: !t.checked && t.labels.includes("in-progress"),
+      projectId: parentId ?? null,
+      projectTitle: (parentId && pageById.get(parentId)?.title) || null,
+      categoryTitle: (t.projectId && todoistProjectById.get(t.projectId)?.name) || null,
+      hasRecurringTag: isRecurringProjectTask(t.projectId),
+      dueIsRecurring: Boolean(t.dueIsRecurring),
+      overdueDays: t.checked ? null : overdueDaysFor(date),
+      updatedAt: t.updatedAt ?? null,
     };
   }
 
@@ -498,298 +482,66 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
       }
     }
   }
-  const openTodoistIdsAlreadyShown = new Set(
-    [...todayTasks, ...overdueTasks]
-      .filter((s) => !s.done && s.todoistTaskId)
-      .map((s) => s.todoistTaskId!),
-  );
-  // Direct Todoist rows. Linked rows are used as a fallback when their Notion
-  // mirror does not already produce an open Today item.
+  const openIn = (...lists: Subtask[][]) =>
+    new Set(lists.flat().flatMap((s) => (!s.done && s.todoistTaskId ? [s.todoistTaskId] : [])));
+  const shownAsDue = openIn(todayTasks, overdueTasks);
+  const shownAsUpcoming = openIn(next7DaysTasks);
+  // Direct Todoist rows. A linked task is usually shown by its Notion sub-task
+  // already; it gets a row here when that one is behind, or when its page is a
+  // project of its own, which is nobody's sub-task.
   for (const t of tasks) {
-    const link = linkByTodoist.get(t.id);
-    const linkedPage = link?.notionPageId ? pageById.get(link.notionPageId) : undefined;
-    const linkedProject = linkedPage?.parentId ? pageById.get(linkedPage.parentId) : linkedPage;
-    const todoistProject = t.projectId ? todoistProjectById.get(t.projectId) : undefined;
-    const tDueDate = todoistDueDate(t);
-    const isDueToday = dateInRange(tDueDate, todayStart, todayEnd);
-    const tPastDueDays = overdueDaysFor(tDueDate);
-    const tOverdueDays = t.checked ? null : tPastDueDays;
-    const tCompletedToday = Boolean(
-      t.checked && t.updatedAt && t.updatedAt.getTime() >= todayStart.getTime(),
-    );
+    const linked = linkByTodoist.has(t.id);
+    const task = todoistToSubtask(t);
+    const isDueToday = dateInRange(task.date, todayStart, todayEnd);
 
-    if (!t.checked && t.projectId && personalProjectIds.has(t.projectId)) {
-      // Overdue personal tasks surface in the Overdue block instead, mirroring
-      // how due-today personal tasks only appear under Today.
-      if (!isDueToday && tOverdueDays == null) {
-        personalTasks.push({
-          key: `p:${t.id}`,
-          title: t.content,
-          description: t.description ?? null,
-          status: "Not started",
-          done: false,
-          date: tDueDate,
-          dateHasTime: todoistDueHasTime(t),
-          priority: todoistPriorityToNotion(t.priority),
-          source: link ? "both" : "todoist",
-          notionPageId: link?.notionPageId ?? null,
-          todoistTaskId: t.id,
-          inProgress: t.labels.includes("in-progress"),
-          projectId: null,
-          projectTitle: linkedProject?.title ?? null,
-          categoryTitle: todoistProject?.name ?? null,
-          estimateMinutes: null,
-          hasRecurringTag: isRecurringProjectTask(t.projectId),
-          dueIsRecurring: Boolean(t.dueIsRecurring),
-          overdueDays: null,
-          updatedAt: t.updatedAt ?? null,
-        });
-      }
-    }
-
-    if (!tDueDate) continue;
-
-    if (link && (t.checked || openTodoistIdsAlreadyShown.has(t.id))) continue;
-
-    // Unlinked, was overdue, ticked off today: keep it visible in the Done
-    // group. Linked rows exited above and surface via their Notion mirror.
-    if (tPastDueDays != null && tCompletedToday) {
-      todayTasks.push({
-        key: `t:${t.id}`,
-        title: t.content,
-        description: t.description ?? null,
-        status: "Done",
-        done: true,
-        date: tDueDate,
-        dateHasTime: todoistDueHasTime(t),
-        priority: todoistPriorityToNotion(t.priority),
-        source: "todoist",
-        notionPageId: null,
-        todoistTaskId: t.id,
-        inProgress: false,
-        projectId: null,
-        projectTitle: linkedProject?.title ?? null,
-        categoryTitle: todoistProject?.name ?? null,
-        estimateMinutes: null,
-        hasRecurringTag: isRecurringProjectTask(t.projectId),
-        dueIsRecurring: Boolean(t.dueIsRecurring),
-        overdueDays: null,
-        updatedAt: t.updatedAt ?? null,
-      });
-      continue;
-    }
-
-    if (tOverdueDays != null) {
-      overdueTasks.push({
-        key: `t:${t.id}`,
-        title: t.content,
-        description: t.description ?? null,
-        status: "Not started",
-        done: false,
-        date: tDueDate,
-        dateHasTime: todoistDueHasTime(t),
-        priority: todoistPriorityToNotion(t.priority),
-        source: link ? "both" : "todoist",
-        notionPageId: link?.notionPageId ?? null,
-        todoistTaskId: t.id,
-        inProgress: t.labels.includes("in-progress"),
-        projectId: null,
-        projectTitle: linkedProject?.title ?? null,
-        categoryTitle: todoistProject?.name ?? null,
-        estimateMinutes: null,
-        hasRecurringTag: isRecurringProjectTask(t.projectId),
-        dueIsRecurring: Boolean(t.dueIsRecurring),
-        overdueDays: tOverdueDays,
-        updatedAt: t.updatedAt ?? null,
-      });
-      continue;
-    }
-
+    // Overdue personal tasks surface in the Overdue block instead, mirroring
+    // how due-today personal tasks only appear under Today.
     if (
-      !link &&
+      !task.done &&
+      t.projectId &&
+      personalProjectIds.has(t.projectId) &&
       !isDueToday &&
-      dateInRange(tDueDate, tomorrowStart, next7DaysEnd) &&
-      !t.checked &&
-      !isRecurringProjectTask(t.projectId)
+      task.overdueDays == null
     ) {
-      next7DaysTasks.push({
-        key: `t:${t.id}`,
-        title: t.content,
-        description: t.description ?? null,
-        status: "Not started",
-        done: false,
-        date: tDueDate,
-        dateHasTime: todoistDueHasTime(t),
-        priority: todoistPriorityToNotion(t.priority),
-        source: "todoist",
-        notionPageId: null,
-        todoistTaskId: t.id,
-        inProgress: t.labels.includes("in-progress"),
-        projectId: null,
-        projectTitle: null,
-        categoryTitle: todoistProject?.name ?? null,
-        estimateMinutes: null,
-        hasRecurringTag: isRecurringProjectTask(t.projectId),
-        dueIsRecurring: Boolean(t.dueIsRecurring),
-        overdueDays: null,
-        updatedAt: t.updatedAt ?? null,
-      });
-    }
-    if (!isDueToday) continue;
-    todayTasks.push({
-      key: `t:${t.id}`,
-      title: t.content,
-      description: t.description ?? null,
-      status: t.checked ? "Done" : "Not started",
-      done: t.checked,
-      date: tDueDate,
-      dateHasTime: todoistDueHasTime(t),
-      priority: todoistPriorityToNotion(t.priority),
-      source: link ? "both" : "todoist",
-      notionPageId: link?.notionPageId ?? null,
-      todoistTaskId: t.id,
-      inProgress: t.labels.includes("in-progress"),
-      projectId: null,
-      projectTitle: linkedProject?.title ?? null,
-      categoryTitle: todoistProject?.name ?? null,
-      estimateMinutes: null,
-      hasRecurringTag: isRecurringProjectTask(t.projectId),
-      dueIsRecurring: Boolean(t.dueIsRecurring),
-      overdueDays: null,
-      updatedAt: t.updatedAt ?? null,
-    });
-
-  }
-  overdueTasks.sort((a, b) => {
-    const ta = dateSortMs(a.date);
-    const tb = dateSortMs(b.date);
-    if (ta !== tb) return ta - tb;
-    return a.title.localeCompare(b.title);
-  });
-  todayTasks.sort((a, b) => {
-    if (a.done !== b.done) return a.done ? 1 : -1;
-    const ta = dateSortMs(a.date);
-    const tb = dateSortMs(b.date);
-    return ta - tb;
-  });
-  personalTasks.sort((a, b) => {
-    const ta = dateSortMs(a.date);
-    const tb = dateSortMs(b.date);
-    if (ta !== tb) return ta - tb;
-    return a.title.localeCompare(b.title);
-  });
-  next7DaysTasks.sort((a, b) => {
-    const ta = dateSortMs(a.date);
-    const tb = dateSortMs(b.date);
-    if (ta !== tb) return ta - tb;
-    return a.title.localeCompare(b.title);
-  });
-  // ----- Next 3 days events grouped
-  const buckets = makeDayBuckets(now, 3);
-
-  const THOMAS_CALENDAR_ID = "thomas.brosens@gmail.com";
-  const SRIYA_CALENDAR_ID = "sriya.sundaresan@gmail.com";
-  const thomasLower = THOMAS_CALENDAR_ID.toLowerCase();
-  const sriyaLower = SRIYA_CALENDAR_ID.toLowerCase();
-
-  function normalizeForDedupe(s: string | null): string {
-    return (s ?? "")
-      .trim()
-      .replace(/\s+/g, " ")
-      .toLowerCase();
-  }
-
-  function ownerFromCalendarIds(ids: Set<string>): Pick<Next3DaysEvent, "owner" | "ownerLabel"> {
-    const hasThomas = ids.has(thomasLower);
-    const hasSriya = ids.has(sriyaLower);
-    if (hasThomas && hasSriya) {
-      return {
-        owner: "both",
-        ownerLabel: `${THOMAS_CALENDAR_ID} + ${SRIYA_CALENDAR_ID}`,
-      };
-    }
-    if (hasThomas) return { owner: "thomas", ownerLabel: THOMAS_CALENDAR_ID };
-    if (hasSriya) return { owner: "sriya", ownerLabel: SRIYA_CALENDAR_ID };
-    return { owner: "other", ownerLabel: [...ids][0] ?? "" };
-  }
-
-  type BucketMergedEntry = {
-    id: string;
-    start: Date | null;
-    end: Date | null;
-    allDay: boolean;
-    summary: string | null;
-    location: string | null;
-    calendarIds: Set<string>;
-    meetingUrl: string | null;
-    htmlLink: string | null;
-  };
-
-  const bucketsByKey = new Set(buckets.map((b) => b.key));
-  const mergedByBucket = new Map<string, Map<string, BucketMergedEntry>>();
-
-  for (const e of events) {
-    if (!e.start) continue;
-    const dayKey = bucketKey(new Date(e.start));
-    if (!bucketsByKey.has(dayKey)) continue;
-
-    const startIso = e.start ? e.start.toISOString() : "null";
-    const endIso = e.end ? e.end.toISOString() : "null";
-    const sig = `${startIso}|${endIso}|${normalizeForDedupe(e.summary)}|${normalizeForDedupe(e.location)}`;
-
-    const bucketMap = mergedByBucket.get(dayKey) ?? new Map<string, BucketMergedEntry>();
-    const existing = bucketMap.get(sig);
-    if (existing) {
-      existing.calendarIds.add(e.calendarId.toLowerCase());
-      continue;
+      personalTasks.push(task);
     }
 
-    bucketMap.set(sig, {
-      id: sig,
-      start: e.start,
-      end: e.end,
-      allDay: e.allDay,
-      summary: e.summary ?? null,
-      location: e.location ?? null,
-      calendarIds: new Set([e.calendarId.toLowerCase()]),
-      meetingUrl: extractMeetingUrl({ raw: e.raw, location: e.location ?? null }),
-      htmlLink: e.htmlLink ?? null,
-    });
-    mergedByBucket.set(dayKey, bucketMap);
+    if (!task.date || (linked && (task.done || shownAsDue.has(t.id)))) continue;
+
+    if (isDueToday) {
+      todayTasks.push(task);
+    } else if (task.overdueDays != null) {
+      overdueTasks.push(task);
+    } else if (overdueDaysFor(task.date) != null && completedToday(task)) {
+      // Was overdue, ticked off today: keep it visible in the Done group.
+      todayTasks.push(task);
+    } else if (
+      !task.done &&
+      !task.hasRecurringTag &&
+      !shownAsUpcoming.has(t.id) &&
+      dateInRange(task.date, tomorrowStart, next7DaysEnd)
+    ) {
+      next7DaysTasks.push(task);
+    }
   }
+  overdueTasks.sort(bySoonest);
+  // Most of a day's tasks have no time, so the priority decides among them. What is
+  // left stays in the order it came in, which keeps a project's tasks together.
+  todayTasks.sort(
+    (a, b) =>
+      Number(a.done) - Number(b.done) ||
+      dueSortMs(a.date) - dueSortMs(b.date) ||
+      priorityRank(a) - priorityRank(b),
+  );
+  personalTasks.sort(bySoonest);
+  next7DaysTasks.sort(bySoonest);
 
-  const next3Days: DayGroupedEvents[] = buckets.map((b) => {
-    const bucketMap = mergedByBucket.get(b.key) ?? new Map<string, BucketMergedEntry>();
-
-    const mergedEvents: Next3DaysEvent[] = [...bucketMap.values()].map((entry) => {
-      const owner = ownerFromCalendarIds(entry.calendarIds);
-      return {
-        id: entry.id,
-        owner: owner.owner,
-        ownerLabel: owner.ownerLabel,
-        calendarIds: [...entry.calendarIds],
-        summary: entry.summary,
-        location: entry.location,
-        start: entry.start,
-        end: entry.end,
-        allDay: entry.allDay,
-        meetingUrl: entry.meetingUrl,
-        htmlLink: entry.htmlLink,
-      };
-    });
-
-    mergedEvents.sort((a, b) => {
-      const at = a.start?.getTime() ?? Number.MAX_SAFE_INTEGER;
-      const bt = b.start?.getTime() ?? Number.MAX_SAFE_INTEGER;
-      if (at !== bt) return at - bt;
-      return (a.summary ?? "").localeCompare(b.summary ?? "");
-    });
-
-    return { bucket: b, events: mergedEvents };
-  });
+  const next3Days = eventsByDay(events, makeDayBuckets(now, 3));
 
   // ----- Project groups
-  const isTrip = (p: Project) => /travel/i.test(p.categoryTitle ?? "");
+  // Exactly what the Trips view shows. "Anything about travel" would also leave
+  // out projects that are in no view at all then.
+  const isTrip = (p: Project) => isTravelEventsCategory(p.categoryTitle);
   const isLifeArea = (p: Project) => p.isLifeArea;
   // Skip accidental empty rows in Notion (no title, no children, no notes/next step).
   // The DB still contains them but they're noise on the dashboard.
@@ -856,13 +608,13 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
     projectsByCategory.push(toCategoryGroup(null, "Uncategorized", uncategorized));
   }
 
-  // ----- Trips (Travel/Events only; include Done; start date today or later)
+  // ----- Trips (Travel/Events only; include Done; not over yet)
   const upcomingTrips = allProjects
-    .filter((p) => isTravelEventsCategory(p.categoryTitle))
-    .filter(
-      (p) =>
-        p.dateStart != null && startOfDay(p.dateStart).getTime() >= todayStart.getTime(),
-    )
+    .filter(isTrip)
+    .filter((p) => {
+      const lastDay = p.dateEnd ?? p.dateStart;
+      return p.dateStart != null && lastDay != null && lastDay.getTime() >= todayStart.getTime();
+    })
     .sort((a, b) => {
       const ad = a.dateStart?.getTime() ?? Number.MAX_SAFE_INTEGER;
       const bd = b.dateStart?.getTime() ?? Number.MAX_SAFE_INTEGER;
@@ -871,7 +623,7 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
 
   // ----- Dateless trips (Travel/Events with no start date; exclude Done and empty shells)
   const datelessTrips = allProjects
-    .filter((p) => isTravelEventsCategory(p.categoryTitle))
+    .filter(isTrip)
     .filter((p) => p.dateStart == null && p.status !== "Done")
     .filter((p) => normalizedTitle(p.title) !== null)
     .sort((a, b) => {
@@ -883,11 +635,11 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
     });
 
   // ----- Life areas (top-level pages with focus = Life Area)
-  const lifeAreas = allProjects.filter((p) => p.isLifeArea).slice(0, 8);
+  const lifeAreas = allProjects.filter((p) => p.isLifeArea);
 
   // ----- Meta for hero header
-  const todayEvents = events.filter((e) => e.start && sameDay(new Date(e.start), now));
-  const nextEvt = todayEvents.find((e) => e.start && new Date(e.start).getTime() > now.getTime());
+  const meetings = next3Days[0].events.filter((e) => !e.allDay);
+  const nextMeeting = meetings.find((e) => e.start > now);
   const openDueToday = todayTasks.filter((t) => !t.done);
   const todayOpenRecurringCount = openDueToday.filter((t) => t.hasRecurringTag).length;
   const overdueOpenRecurringCount = overdueTasks.filter((t) => t.hasRecurringTag).length;
@@ -896,9 +648,9 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
     todayOpenRecurringCount,
     overdueOpenCount: overdueTasks.length - overdueOpenRecurringCount,
     overdueOpenRecurringCount,
-    todayMeetingCount: todayEvents.length,
-    nextEvent: nextEvt && nextEvt.start
-      ? { summary: nextEvt.summary ?? "(untitled)", start: new Date(nextEvt.start) }
+    todayMeetingCount: meetings.length,
+    nextEvent: nextMeeting
+      ? { summary: nextMeeting.summary ?? "(untitled)", start: nextMeeting.start }
       : null,
     sources,
   };
@@ -907,8 +659,7 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
 
   return {
     now,
-    events,
-    todayEvents,
+    timeZone: localTimeZone(),
     todayTasks,
     overdueTasks,
     personalTasks,
@@ -922,23 +673,35 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
     datelessTrips,
     lifeAreas,
     meta,
-    lastSyncAt,
-    notionDataVersion,
+    dataVersion,
     isEmpty,
   };
 }
 
-export async function loadDashboardSafe(now = new Date()):
-  Promise<{ data: DashboardData | null; error: string | null }> {
+export type DashboardLoad =
+  | { data: DashboardData }
+  /** `needsSetup`: it can't work before someone changes something. Otherwise it may next time. */
+  | { data: null; error: string; needsSetup: boolean };
+
+export async function loadDashboardSafe(now = new Date()): Promise<DashboardLoad> {
   try {
-    const data = await loadDashboard(now);
-    return { data, error: null };
-  } catch (err) {
-    return { data: null, error: (err as Error).message };
+    return { data: await loadDashboard(now) };
+  } catch (e) {
+    const error = rootCause(e);
+    return { data: null, error: error.message, needsSetup: isSetupError(error) };
   }
 }
 
-export function daysUntil(d: Date, from = new Date()): number {
-  const ms = startOfDay(d).getTime() - startOfDay(from).getTime();
-  return Math.round(ms / 86_400_000);
+/** Drizzle wraps what the database said in an error that quotes the whole query. */
+function rootCause(error: unknown): Error {
+  let deepest = error as Error;
+  while (deepest.cause instanceof Error) deepest = deepest.cause;
+  return deepest;
+}
+
+/** No database configured, or one whose tables or columns are not there yet. */
+function isSetupError(error: Error & { code?: unknown }): boolean {
+  return (
+    error.message === "DATABASE_URL missing" || error.code === "42P01" || error.code === "42703"
+  );
 }

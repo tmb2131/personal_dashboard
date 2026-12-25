@@ -1,24 +1,24 @@
 "use client";
 
 import type { Project } from "@/lib/dashboard-data";
+import { notionPageUrl } from "@/lib/links";
+import { EmptyState } from "./empty-state";
 import { SectionCollapseControls } from "./section-collapse-controls";
 import { SectionHeader } from "./section-header";
 import { useSectionVisibility } from "./section-visibility-context";
+import { useShowMore } from "./use-show-more";
+
+/** How many show before "Show more" takes over. */
+const LIMIT = 8;
 
 export function LifeAreas({ areas }: { areas: Project[] }) {
   const { collapsed, hidden } = useSectionVisibility("life-areas");
-
+  const { visible, button } = useShowMore(areas, LIMIT);
   if (hidden) return null;
 
   return (
-    <section id="life-areas" className="border-t border-border scroll-mt-6">
-      <SectionHeader
-        eyebrow="Life Areas"
-        title=""
-        count={areas.length}
-        source="notion"
-        sourceKey="notion"
-      >
+    <section className="border-t border-border">
+      <SectionHeader title="Life Areas" count={areas.length} sourceKey="notion">
         <SectionCollapseControls
           sectionId="life-areas"
           bodyId="life-areas-body"
@@ -26,33 +26,41 @@ export function LifeAreas({ areas }: { areas: Project[] }) {
         />
       </SectionHeader>
 
-      {!collapsed &&
-        (areas.length === 0 ? (
-          <div id="life-areas-body" className="px-5 pb-5 text-[12px] text-fg-subtle">
-            None marked
-          </div>
-        ) : (
-          <div
-            id="life-areas-body"
-            className="grid grid-cols-2 gap-x-4 gap-y-3 px-5 pb-5"
-          >
-            {areas.map((a) => {
-              const motto = a.keyNextStep ?? a.notes;
-              return (
-                <div key={a.id} className="min-w-0">
-                  <div className="flex items-baseline gap-2">
-                    <span className="truncate text-[14px] font-medium">{a.title}</span>
-                  </div>
-                  {motto && (
-                    <div className="mt-0.5 truncate font-serif italic text-[12px] text-fg-muted">
-                      {motto}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        ))}
+      {!collapsed && (
+        <div id="life-areas-body">
+          {areas.length === 0 ? (
+            <EmptyState message="None marked in Notion." />
+          ) : (
+            <ul className="grid grid-cols-2 gap-x-4 gap-y-3 px-5 pb-4">
+              {visible.map((a) => {
+                const motto = a.keyNextStep || a.notes;
+                return (
+                  <li key={a.id} className="min-w-0">
+                    <a
+                      href={notionPageUrl(a.id)}
+                      target="_blank"
+                      rel="noreferrer"
+                      title={`Open ${a.title} in Notion`}
+                      className="line-clamp-2 text-[14px] leading-[20px] font-medium break-words underline-offset-2 hover:underline"
+                    >
+                      {a.title}
+                    </a>
+                    {motto && (
+                      <p
+                        title={motto}
+                        className="mt-0.5 line-clamp-2 font-serif text-[12px] text-fg-muted italic"
+                      >
+                        {motto}
+                      </p>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {button}
+        </div>
+      )}
     </section>
   );
 }

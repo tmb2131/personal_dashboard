@@ -197,6 +197,14 @@ export async function upsertTodoistTasks(
   return changed.map((row) => row.id);
 }
 
+const PROJECT_CONTENT = {
+  name: projects.name,
+  parentId: projects.parentId,
+  color: projects.color,
+  archived: projects.archived,
+};
+
+/** Like tasks, written only when something changed: open pages go by that. */
 async function upsertProjects(list: TodoistProject[], now: Date) {
   if (!list.length) return;
   await db
@@ -214,14 +222,8 @@ async function upsertProjects(list: TodoistProject[], now: Date) {
     )
     .onConflictDoUpdate({
       target: projects.id,
-      set: takeIncoming({
-        name: projects.name,
-        parentId: projects.parentId,
-        color: projects.color,
-        archived: projects.archived,
-        raw: projects.raw,
-        updatedAt: projects.updatedAt,
-      }),
+      set: takeIncoming({ ...PROJECT_CONTENT, raw: projects.raw, updatedAt: projects.updatedAt }),
+      setWhere: incomingDiffers(PROJECT_CONTENT),
     });
 }
 

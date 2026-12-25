@@ -8,12 +8,8 @@ export function SectionSkeleton({
   className?: string;
 }) {
   return (
-    <section
-      className={cn("border-t border-border", className)}
-      aria-busy="true"
-      aria-live="polite"
-    >
-      <div className="flex items-baseline justify-between gap-4 px-4 pt-5 pb-3 sm:px-5">
+    <section className={cn("border-t border-border", className)}>
+      <div className="flex items-center justify-between gap-4 px-5 pt-5 pb-4">
         <div className="flex items-baseline gap-2">
           <div className="h-3 w-16 animate-pulse rounded bg-pill-bg" />
           <span className="text-fg-subtle">·</span>

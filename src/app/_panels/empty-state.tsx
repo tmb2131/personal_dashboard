@@ -37,7 +37,7 @@ export function EmptyState({
           type="button"
           onClick={cta.onClick}
           disabled={cta.disabled}
-          className="text-fg-subtle underline decoration-dotted underline-offset-2 transition-colors duration-200 ease-out motion-reduce:duration-0 hover:text-fg disabled:opacity-50"
+          className="tap-area text-fg-subtle underline decoration-dotted underline-offset-2 transition-colors duration-200 ease-out motion-reduce:duration-0 hover:text-fg disabled:opacity-50"
         >
           {cta.label}
         </button>
@@ -47,6 +47,5 @@ export function EmptyState({
 }
 
 export function dispatchShortcut(type: string) {
-  if (typeof window === "undefined") return;
   window.dispatchEvent(new CustomEvent("dashboard-shortcut", { detail: { type } }));
 }

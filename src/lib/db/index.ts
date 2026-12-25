@@ -1,5 +1,5 @@
 import { neon, type NeonQueryFunction } from "@neondatabase/serverless";
-import { getTableColumns } from "drizzle-orm";
+import { getTableColumns, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/neon-http";
 import * as schema from "./schema";
 
@@ -23,13 +23,11 @@ function createSqlClient(): NeonQueryFunction<false, false> {
   ) as unknown as NeonQueryFunction<false, false>;
 }
 
-const sql = createSqlClient();
-
-export const db = drizzle(sql, { schema });
+export const db = drizzle(createSqlClient(), { schema });
 export { schema };
 
 /**
- * Every-column-but-`raw` projections for the tables read in bulk.
+ * Projections without `raw` for the tables read in bulk.
  *
  * `raw` holds the full upstream API object per row and dwarfs everything else.
  * Nothing reads the Notion ones — they are written by the sync and never looked
@@ -38,8 +36,9 @@ export { schema };
  * instead. Derived via `getTableColumns` so new columns are picked up
  * automatically; only `raw` has to be opted out.
  *
- * Note that the Todoist and gcal `raw` columns *are* read (`raw.due`,
- * meeting URLs), so no equivalent exists for those tables.
+ * Of a Todoist task the due date in there *is* read, so that much comes along.
+ * The calendar has no projection: few events are read, and their `raw` is where
+ * the link to the call is.
  */
 function withoutRaw<T extends { raw: unknown }>(columns: T): Omit<T, "raw"> {
   const rest = { ...columns };
@@ -49,3 +48,7 @@ function withoutRaw<T extends { raw: unknown }>(columns: T): Omit<T, "raw"> {
 
 export const notionPageColumns = withoutRaw(getTableColumns(schema.notionPages));
 export const notionCategoryColumns = withoutRaw(getTableColumns(schema.notionCategories));
+export const todoistTaskColumns = {
+  ...withoutRaw(getTableColumns(schema.todoistTasks)),
+  raw: sql<unknown>`jsonb_build_object('due', ${schema.todoistTasks.raw} -> 'due')`.as("raw"),
+};

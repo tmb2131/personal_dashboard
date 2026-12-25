@@ -1,40 +1,37 @@
-import { max } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 
-function toEpochMs(value: unknown): number | null {
-  if (value instanceof Date) {
-    const ms = value.getTime();
-    return Number.isNaN(ms) ? null : ms;
-  }
-  if (typeof value === "string") {
-    const ms = new Date(value).getTime();
-    return Number.isNaN(ms) ? null : ms;
-  }
-  return null;
-}
+/** Everything on the dashboard comes out of these. */
+const SHOWN = [
+  schema.notionPages,
+  schema.notionCategories,
+  schema.todoistTasks,
+  schema.todoistProjects,
+  schema.gcalEvents,
+];
 
 /**
- * Newest `updated_at` across every Notion row, as epoch ms.
+ * A mark that is different as soon as anything on the dashboard is.
  *
- * An open tab compares this against the version baked into its rendered payload
- * to notice Notion writes that arrived by webhook. Both sides must come from
- * this one helper over *all* rows — archived included. `loadDashboard` only
- * selects `archived = false`, and computing the version from that filtered set
- * would leave this value permanently ahead once a page is archived, refreshing
- * the page forever.
+ * An open page holds the one it was drawn with against the current one. Its own
+ * syncs tell it what they brought in, but not what arrived without it: by
+ * webhook, or through the dashboard on another device, which had already stored
+ * the change by the time this one asked.
  *
- * `sync_state` is deliberately not used: `syncTodoist` bumps `lastFullSyncAt`
- * on every run even when nothing changed.
+ * Both sides must come from this helper, over *all* rows. `loadDashboard` leaves
+ * out archived pages, for one, and a mark made of what it reads would never
+ * match this one and redraw the page forever.
+ *
+ * The number of rows is in it because a deleted one leaves no date behind.
+ * `sync_state` is not, on purpose: that is written on every poll.
  */
-export async function getNotionDataVersion(): Promise<number | null> {
-  const [pages, categories] = await Promise.all([
-    db.select({ value: max(schema.notionPages.updatedAt) }).from(schema.notionPages),
-    db.select({ value: max(schema.notionCategories.updatedAt) }).from(schema.notionCategories),
-  ]);
-
-  const stamps = [toEpochMs(pages[0]?.value), toEpochMs(categories[0]?.value)].filter(
-    (ms): ms is number => ms != null,
+export async function getDataVersion(): Promise<string> {
+  const marks = SHOWN.map(
+    (table) =>
+      sql`(SELECT concat(count(*), '@', extract(epoch FROM max(${table.updatedAt}))) FROM ${table})`,
   );
-
-  return stamps.length > 0 ? Math.max(...stamps) : null;
+  const { rows } = await db.execute<{ version: string }>(
+    sql`SELECT concat_ws(' ', ${sql.join(marks, sql`, `)}) AS version`,
+  );
+  return rows[0].version;
 }

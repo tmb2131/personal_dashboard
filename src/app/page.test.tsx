@@ -12,16 +12,29 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/auth", () => ({ auth: mocks.auth }));
 vi.mock("@/lib/dashboard-data", () => ({ loadDashboardSafe: mocks.loadDashboardSafe }));
 vi.mock("next/navigation", () => ({ redirect: mocks.redirect }));
-vi.mock("./_panels/auto-todoist-sync", () => ({ AutoTodoistSync: () => null }));
+vi.mock("next/headers", () => ({
+  cookies: async () => ({
+    getAll: () => [
+      { name: "__Secure-authjs.session-token", value: "secret" },
+      { name: "dashboard-active-view", value: "today" },
+    ],
+  }),
+}));
 vi.mock("./_panels/dashboard-client", () => ({ DashboardClient: () => null }));
-vi.mock("./_panels/hero-header", () => ({ HeroHeader: () => null }));
-vi.mock("./_panels/manual-sync-button", () => ({ ManualSyncButton: () => null }));
-vi.mock("./_panels/sync-status-context", () => ({ SyncStatusProvider: () => null }));
-vi.mock("./_panels/today-recurring-tasks-context", () => ({
-  TodayRecurringTasksProvider: () => null,
+vi.mock("./_panels/database-problem", () => ({
+  DatabaseUnreachable: () => null,
+  SetupNeeded: () => null,
 }));
 
+import { DashboardClient } from "./_panels/dashboard-client";
+import { DatabaseUnreachable, SetupNeeded } from "./_panels/database-problem";
 import DashboardPage from "./page";
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.auth.mockResolvedValue({ user: { email: "me@example.com" } });
+  mocks.loadDashboardSafe.mockResolvedValue({ data: { isEmpty: false } });
+});
 
 /**
  * The page checks the session itself rather than trusting `src/proxy.ts` to have
@@ -29,11 +42,6 @@ import DashboardPage from "./page";
  * only thing standing between a visitor and every task and calendar entry here.
  */
 describe("DashboardPage sign-in check", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mocks.loadDashboardSafe.mockResolvedValue({ data: { isEmpty: false }, error: null });
-  });
-
   it.each([
     ["no session", null],
     ["an Auth.js error in place of a session", { message: "There was a problem" }],
@@ -46,12 +54,36 @@ describe("DashboardPage sign-in check", () => {
   });
 
   it("loads the dashboard for a signed-in user", async () => {
-    mocks.auth.mockResolvedValue({ user: { email: "me@example.com" } });
-
     const page = await DashboardPage();
 
     expect(mocks.redirect).not.toHaveBeenCalled();
     expect(mocks.loadDashboardSafe).toHaveBeenCalledOnce();
-    expect(page?.props.data).toEqual({ isEmpty: false });
+    expect(page.type).toBe(DashboardClient);
+    expect(page.props).toMatchObject({ data: { isEmpty: false } });
+  });
+});
+
+describe("DashboardPage", () => {
+  it("hands over how the dashboard was left, and no other cookie", async () => {
+    const page = await DashboardPage();
+
+    expect(page.props).toMatchObject({ savedState: { "dashboard-active-view": "today" } });
+    expect(JSON.stringify(page.props)).not.toContain("secret");
+  });
+
+  it("asks for setup when the database isn't there, and is patient when it doesn't answer", async () => {
+    mocks.loadDashboardSafe.mockResolvedValue({
+      data: null,
+      error: "DATABASE_URL missing",
+      needsSetup: true,
+    });
+    expect((await DashboardPage()).type).toBe(SetupNeeded);
+
+    mocks.loadDashboardSafe.mockResolvedValue({
+      data: null,
+      error: "fetch failed",
+      needsSetup: false,
+    });
+    expect((await DashboardPage()).type).toBe(DatabaseUnreachable);
   });
 });

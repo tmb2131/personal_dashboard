@@ -1,9 +1,10 @@
 "use client";
 
 import { useMemo } from "react";
-import { categoryDot, cn } from "@/lib/utils";
+import { categoryDot } from "@/lib/utils";
 import type { CategoryGroup } from "@/lib/dashboard-data";
 import { EmptyState } from "./empty-state";
+import { Chevron } from "./icons";
 import { ProjectRow } from "./projects";
 import { SectionHeader } from "./section-header";
 import { jsonCodec, usePersistedState } from "./use-persisted-state";
@@ -20,30 +21,6 @@ function groupKey(group: CategoryGroup): string {
   return group.id ?? `title:${group.title}`;
 }
 
-function Chevron({ open }: { open: boolean }) {
-  return (
-    <svg
-      width="10"
-      height="10"
-      viewBox="0 0 24 24"
-      aria-hidden
-      className={cn(
-        "block shrink-0 transition-transform duration-200 ease-out motion-reduce:duration-0",
-        open && "rotate-90",
-      )}
-    >
-      <path
-        d="M9 5l7 7-7 7"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
 function CategorySection({
   group,
   open,
@@ -53,7 +30,6 @@ function CategorySection({
   open: boolean;
   onToggle: () => void;
 }) {
-  const dot = categoryDot(group.title);
   const projectCount = group.projects.length;
 
   return (
@@ -62,21 +38,23 @@ function CategorySection({
         type="button"
         onClick={onToggle}
         aria-expanded={open}
-        className="flex w-full items-center gap-2.5 px-5 py-3 text-left transition-colors duration-200 ease-out motion-reduce:duration-0 hover:bg-bg-elevated/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg-muted/40"
+        className="flex w-full items-center gap-2.5 rounded-lg px-5 py-3 text-left transition-colors duration-200 ease-out hover:bg-bg-elevated/50 motion-reduce:duration-0"
       >
         <span className="text-fg-subtle">
           <Chevron open={open} />
         </span>
-        <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: dot }} />
-        <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium">
-          {group.title}
-        </span>
-        <span className="shrink-0 text-[11px] tabular-nums text-fg-muted">
+        <span
+          aria-hidden
+          className="h-2 w-2 shrink-0 rounded-full"
+          style={{ background: categoryDot(group.title) }}
+        />
+        <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium">{group.title}</span>
+        <span className="shrink-0 text-[11px] text-fg-muted tabular-nums">
           {projectCount === 0
-            ? "—"
-            : group.openSubtasks > 0
-              ? `${projectCount} · ${group.openSubtasks} open`
-              : `${projectCount}`}
+            ? "none"
+            : `${projectCount} ${projectCount === 1 ? "project" : "projects"}${
+                group.openSubtasks > 0 ? ` · ${group.openSubtasks} open` : ""
+              }`}
         </span>
       </button>
 
@@ -86,7 +64,7 @@ function CategorySection({
         ) : (
           <ul className="pb-1">
             {group.projects.map((p) => (
-              <ProjectRow key={p.id} p={p} />
+              <ProjectRow key={p.id} p={p} showCategory={false} />
             ))}
           </ul>
         ))}
@@ -120,14 +98,8 @@ export function Categories({ groups }: { groups: CategoryGroup[] }) {
   const totalProjects = groups.reduce((sum, g) => sum + g.projects.length, 0);
 
   return (
-    <section id="categories" className="border-t border-border scroll-mt-6">
-      <SectionHeader
-        eyebrow="Categories"
-        title=""
-        count={groups.length}
-        source="notion"
-        sourceKey="notion"
-      />
+    <section className="border-t border-border">
+      <SectionHeader title="Categories" count={groups.length} sourceKey="notion" />
 
       {totalProjects === 0 ? (
         <EmptyState message="No projects yet." />

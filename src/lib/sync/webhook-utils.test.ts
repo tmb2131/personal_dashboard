@@ -6,7 +6,8 @@ import {
 } from "./webhook-utils";
 
 describe("webhook utils", () => {
-  it("collects and deduplicates notion page ids", () => {
+  // What a page sits in is a database or another page, and neither has changed.
+  it("collects and deduplicates notion page ids, without their parents", () => {
     const ids = collectNotionPageIdsFromPayload({
       entity: { id: "page_123456789" },
       data: { object: "page", id: "page_abcdefghi", parent: { id: "parent_abcdefghi" } },
@@ -16,7 +17,6 @@ describe("webhook utils", () => {
     expect(ids).toEqual([
       "page_123456789",
       "page_abcdefghi",
-      "parent_abcdefghi",
       "page_xyzxyzxyz",
     ]);
   });

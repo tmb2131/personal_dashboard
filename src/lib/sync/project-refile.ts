@@ -4,9 +4,9 @@
  *
  * Why this exists: nothing in the sync has ever moved a task between Todoist
  * projects. The create passes choose a project once, at creation, and every
- * repair path after that touches fields only — `syncHash` folds in
- * `page.categoryId ?? task.projectId`, never both, so a page and its task
- * disagreeing about which project they are in does not even register as drift.
+ * repair path after that touches fields only. Which project each side is in is
+ * not something a link remembers (see `link-record.ts`), so a page and its task
+ * disagreeing about it does not even register as drift.
  *
  * That leaves one gap wide open, and it is the common one.
  * `createMissingNotionMirrors` files a task captured in the Todoist inbox under
@@ -27,15 +27,17 @@ import { TodoistApi } from "@doist/todoist-api-typescript";
 import { db, schema } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
 import { mapBoundedConcurrent } from "@/lib/sync/concurrency";
-import { MIRROR_PROJECT_NAME } from "@/lib/sync/mirror-backfill";
 import { NOTION_INBOX_PROJECT_TITLE } from "@/lib/sync/notion-backfill";
-import { refreshTaskLinkHash } from "@/lib/sync/orchestrator";
 import {
   buildTodoistProjectIdByName,
   planRefileMoves,
   type RefileMove,
 } from "@/lib/sync/project-refile-utils";
-import { getInboxProjectId, syncTodoistTasksByIds } from "@/lib/sync/todoist";
+import {
+  getInboxProjectId,
+  MIRROR_PROJECT_NAME,
+  syncTodoistTasksByIds,
+} from "@/lib/sync/todoist";
 import { normalizeProjectName } from "@/lib/sync/todoist-projects";
 
 /**
@@ -112,7 +114,6 @@ export async function refileInboxTasks(): Promise<ProjectRefileSummary> {
     // standing here is one set during this run.
     db
       .select({
-        id: schema.taskLinks.id,
         notionPageId: schema.taskLinks.notionPageId,
         todoistTaskId: schema.taskLinks.todoistTaskId,
       })
@@ -169,7 +170,7 @@ export async function refileInboxTasks(): Promise<ProjectRefileSummary> {
   }
 
   // Resolved from the cache the run has just refreshed, rather than through
-  // `resolveMirrorProjectId`: that one falls back to the inbox when the "Notion"
+  // `getMirrorProject`: that one falls back to the inbox when the "Notion"
   // project is missing, which for a pass whose whole job is emptying the inbox
   // would turn every unmatched task into a move to where it already is. No
   // "Notion" project means those tasks are reported as unresolved instead.
@@ -286,22 +287,8 @@ export async function refileInboxTasks(): Promise<ProjectRefileSummary> {
   return summary;
 }
 
-/**
- * Move one task, then put the cache and the link's hash back in step with it.
- *
- * The refresh is not bookkeeping for its own sake. `hashForPair` reads
- * `page.categoryId ?? task.projectId`, so for a page with no category the
- * project this pass just changed is *in* the hash: leave the cached row stale
- * and the next run's drift scan reads the pair as changed and mirrors one side
- * over the other to discover nothing differs. Re-reading the task and
- * recomputing the hash here costs one request and spares that round trip.
- *
- * Doing it after the drift scan in the same run is what makes rewriting the
- * hash safe — any real drift has already been repaired and the hash freshly
- * written, so the only field this changes is the project.
- */
+/** Move one task, and read it back so that the cache says where it is now. */
 async function applyMove(api: TodoistApi, move: RefileMove): Promise<void> {
   await api.moveTask(move.todoistTaskId, { projectId: move.toProjectId });
   await syncTodoistTasksByIds([move.todoistTaskId]);
-  await refreshTaskLinkHash(move.linkId);
 }

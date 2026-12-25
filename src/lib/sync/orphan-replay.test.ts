@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   NOTION_COMPLETION_OPS,
+  REPLAY_OPS,
   TODOIST_COMPLETION_OPS,
   pairOrphans,
   pickId,
@@ -25,11 +26,13 @@ describe("pairOrphans", () => {
   });
 
   it("treats a previous replay as completion (idempotency on repeat runs)", () => {
-    const rows: AuditRowLite[] = [
-      { op: "event_received", payload: { fingerprint: "abc", pageIds: ["p1"] } },
-      { op: "replay", payload: { fingerprint: "abc" } },
-    ];
-    expect(pairOrphans(rows, NOTION_COMPLETION_OPS)).toEqual([]);
+    for (const op of REPLAY_OPS) {
+      const rows: AuditRowLite[] = [
+        { op: "event_received", payload: { fingerprint: "abc" } },
+        { op, payload: { fingerprint: "abc" } },
+      ];
+      expect(pairOrphans(rows, TODOIST_COMPLETION_OPS), `op=${op}`).toEqual([]);
+    }
   });
 
   it("ignores rows without a fingerprint", () => {

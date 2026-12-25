@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 import {
   createProjectSubtaskAction,
   toggleTaskDoneAction,
-  updateProjectSubtaskAction,
+  updateTaskAction,
 } from "../actions";
 
 function toDateInputValue(d: Date): string {
@@ -84,8 +84,9 @@ export function ProjectSubtaskPlanner({
     const dueChanged = editingDueDate !== dateInputOf(editingTask);
     setTaskError(null);
     startTaskTransition(async () => {
-      const result = await updateProjectSubtaskAction({
+      const result = await updateTaskAction({
         notionPageId,
+        todoistTaskId: editingTask.todoistTaskId,
         title: editingTitle.trim(),
         ...(descriptionChanged ? { description: editingDescription } : {}),
         ...(dueChanged ? { dueDate: editingDueDate || null } : {}),

@@ -7,6 +7,7 @@
  * - Writing a Date property replaces it. A write that gives only `start` ends a
  *   date range, because the missing `end` is stored as "no end".
  * - `last_edited_time` only has minute precision.
+ * - One piece of text holds at most 2,000 characters. Longer ones are refused.
  */
 import type { ApiRequest } from "./fake-todoist";
 
@@ -63,6 +64,12 @@ function dateValue(value: { start: string; end?: string | null } | null | undefi
   const offset = (s: string) => s.replace(/Z$/, "+00:00");
   return { start: offset(value.start), end: value.end ? offset(value.end) : null, time_zone: null };
 }
+
+const tooLong = (properties: Record<string, unknown>) =>
+  Object.values(properties).some((property) => {
+    const { title, rich_text } = property as { title?: RichText[]; rich_text?: RichText[] };
+    return (title ?? rich_text)?.some((piece) => piece.text.content.length > 2_000);
+  });
 
 /** Turn the property shapes a write sends into the ones a read returns. */
 function stored(properties: Record<string, unknown>): Record<string, Property> {
@@ -184,6 +191,10 @@ export class FakeNotion {
     }
     if (resource !== "pages") {
       return failure(404, "object_not_found", `Fake Notion has no ${method} ${path}`);
+    }
+
+    if (body.properties && tooLong(body.properties as Record<string, unknown>)) {
+      return failure(400, "validation_error", "text.content.length should be ≤ `2000`");
     }
 
     if (!id) {

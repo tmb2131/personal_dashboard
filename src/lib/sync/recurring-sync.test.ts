@@ -25,7 +25,7 @@ import { describe, expect, it } from "vitest";
 import {
   setTodoistTaskDueAction,
   toggleTaskDoneAction,
-  updateProjectSubtaskAction,
+  updateTaskAction,
 } from "@/app/actions";
 import { syncNotion } from "@/lib/sync/notion";
 import { reconcileAllLinks } from "@/lib/sync/reconcile";
@@ -190,7 +190,9 @@ describe("marking a repeating task Done in Notion", () => {
   it("catches up with the next poll when Todoist takes the tick but not the question after it", async () => {
     await seedWeeklyBins();
     markDoneInNotion(BINS);
-    onNextRequest(/^GET .*\/tasks\/bins$/, () => new Response("{}", { status: 400 }));
+    onNextRequest(/\/tasks\/bins\/close$/, () => {
+      onNextRequest(/^GET .*\/tasks\/bins$/, () => new Response("{}", { status: 400 }));
+    });
     await notionWebhook(BINS);
     minutesPass(1);
     await pollTodoist();
@@ -455,7 +457,7 @@ describe("editing a linked repeating task", () => {
 
   it("keeps the rule when its title is fixed on the dashboard", async () => {
     await seedWeeklyBins();
-    await updateProjectSubtaskAction({ notionPageId: BINS, title: "Take all bins out" });
+    await updateTaskAction({ notionPageId: BINS, title: "Take all bins out" });
 
     expect(todoist.task("bins")).toMatchObject({
       content: "Take all bins out",
@@ -467,7 +469,7 @@ describe("editing a linked repeating task", () => {
 
   it("keeps the rule when a form sends the unchanged date along with a new title", async () => {
     await seedDailyMeds();
-    await updateProjectSubtaskAction({ notionPageId: MEDS, title: "Take both meds", dueDate: day(0) });
+    await updateTaskAction({ notionPageId: MEDS, title: "Take both meds", dueDate: day(0) });
 
     expect(todoist.task("meds")).toMatchObject({
       content: "Take both meds",

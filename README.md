@@ -21,7 +21,7 @@ The plan and architecture decisions live in [`/Users/tombrosens/.claude/plans/i-
 - Linking model: `task_links` and `category_project_links` tables, plus a heuristic title-match backfill.
 - **Reconcile** (daily cron, or the dashboard button) is the "make both apps agree" button. It refreshes the Notion and Todoist caches, then runs five passes:
   1. **Adopt** — an unlinked Notion sub-task and an unlinked Todoist task that share a title *one-for-one* get the `task_links` row they were always missing, and are merged: what one side left blank is filled in from the other, and where both are filled in and disagree the newer one wins. Two rows on either side stay ambiguous and are reported, never guessed at; `link-backfill.ts` is where a human resolves those.
-  2. **Drift** — re-hash every pair and re-mirror whichever side moved.
+  2. **Drift** — compare every linked pair with what both sides looked like when they last agreed, and pass on whatever changed since.
   3. **Notion → Todoist** — create the Todoist side of Notion sub-tasks that never had one. New tasks land in the Todoist project named **Notion** (the inbox if there is no such project).
   4. **Todoist → Notion** — create the Notion side of Todoist tasks that never had one, filed under the Notion project row whose title matches their Todoist project and under the project row named **Inbox** when nothing matches. Todoist's own inbox is called "Inbox" too, so unfiled work lands in the Notion Inbox by the same rule. Tasks in the Todoist **Recurring** project (and anything nested under it) are habits, not tasks, and are left out entirely.
   5. **File out of the inbox** — a linked task sitting in the Todoist **Inbox** whose Notion page is filed under a project other than **Inbox** moves into the Todoist project whose name matches that Notion project, falling back to the **Notion** project when no name matches. It only ever moves tasks *out* of the inbox: a task you filed yourself stays where you put it. Nothing is remembered between runs, so Notion's filing keeps winning — drag a filed task back into the inbox and the next run files it again. Todoist sub-tasks are left alone (the move endpoint takes a project *or* a parent, so filing one would detach it), and a task with no matching project and no **Notion** project to fall back on is reported rather than moved somewhere arbitrary.
@@ -35,10 +35,12 @@ The plan and architecture decisions live in [`/Users/tombrosens/.claude/plans/i-
 
 What you change in one app shows up in the other. These cases are less obvious:
 
+- **Changed in both apps.** Each change is kept: a new title in Notion and a new date in Todoist both arrive. If both apps changed the same thing, the one the dashboard hears from last wins.
 - **Repeating tasks.** Ticking one, in either app or on the dashboard, completes one occurrence: the Todoist task and the Notion page both move to the next date and stay open. Notion can't show that a task repeats, so nothing you do there ends the repeat. A new date moves the current occurrence, and a cleared date is ignored. To stop a repeat, change it in Todoist or clear the date on the dashboard.
 - **Times and date ranges.** Todoist has no end dates, so when a task with a range in Notion moves, the end moves along and the range keeps its length. If only Todoist knows the time, the dashboard shows it as long as both sides agree on the day.
 - **Deleted in Todoist.** The Notion page becomes **Done** and keeps everything else. Undoing the deletion in Todoist reopens it. Reopening the page in Notion makes a new Todoist task.
-- **Archived, ignored or deleted in Notion.** The Todoist task is closed, unless it repeats: closing would only move it to its next date, so it is left as it is.
+- **Archived, ignored or deleted in Notion.** The Todoist task is closed, unless it repeats: closing would only move it to its next date, so it is left as it is. Bringing the page back reopens the task.
+- **A status or priority the dashboard has no name for**, such as one you added in Notion yourself. It stays as it is until you change that same thing in Todoist, and the task is shown without it. The sync writes it to `audit_log` as `unknown_options`.
 
 ## Backups (Neon + optional `pg_dump`)
 

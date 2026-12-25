@@ -112,45 +112,9 @@ export function pickPairDate(
   return addsTime ? other : preferred;
 }
 
-export function syncHash(args: {
-  title: string;
-  status: NotionPage["status"] | null;
-  date: Date | null;
-  priority: NotionPage["priority"] | null;
-  categoryOrProjectId: string | null;
-  /**
-   * Todoist-side authoritative fields, folded into the hash so a change that
-   * originates in Todoist (e.g. a due date moved to another day) busts the hash
-   * even when the mirrored Notion page is untouched. Without this, the drift
-   * detector — which only ever saw the Notion side — treated such a pair as
-   * in-sync and never mirrored the change into Notion, so the dashboard kept
-   * showing the stale Notion date.
-   */
-  todoist?: {
-    content: string;
-    checked: boolean;
-    dueDate: Date | null;
-    priority: number;
-  };
-}): string {
-  const parts = [
-    args.title.trim().toLowerCase(),
-    args.status ?? "",
-    args.date?.toISOString() ?? "",
-    args.priority ?? "",
-    args.categoryOrProjectId ?? "",
-  ];
-  if (args.todoist) {
-    parts.push(
-      args.todoist.content.trim().toLowerCase(),
-      args.todoist.checked ? "1" : "0",
-      args.todoist.dueDate?.toISOString() ?? "",
-      String(args.todoist.priority),
-    );
-  }
-  // Lightweight hash; not cryptographic. djb2 variant.
+/** Lightweight hash; not cryptographic. djb2 variant. */
+export function shortHash(s: string): string {
   let h = 5381;
-  const s = parts.join("");
   for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
   return h.toString(16);
 }

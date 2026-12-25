@@ -16,7 +16,8 @@ import { PgTable } from "drizzle-orm/pg-core";
 import { NextRequest } from "next/server";
 import { afterAll, beforeAll, beforeEach, vi } from "vitest";
 import { db, schema } from "@/lib/db";
-import { insertTaskLinkForPair } from "@/lib/sync/orchestrator";
+import { hashForPair } from "@/lib/sync/link-record";
+import { insertTaskLinkForPair, recordInStep } from "@/lib/sync/orchestrator";
 import { syncNotion } from "@/lib/sync/notion";
 import { syncTodoist } from "@/lib/sync/todoist";
 import { reconcileTodoistSyncResult } from "@/lib/sync/todoist-reconcile";
@@ -185,7 +186,10 @@ export async function seed({
 
   await syncTodoist();
   await syncNotion();
-  for (const [pageId, taskId] of links) await insertTaskLinkForPair(pageId, taskId);
+  for (const [pageId, taskId] of links) {
+    await insertTaskLinkForPair(pageId, taskId);
+    await linkRecord(pageId, "now");
+  }
 
   minutesPass();
   forgetWrites();
@@ -200,6 +204,28 @@ export async function cachedTask(id: string) {
 export async function cachedPage(id: string) {
   const [row] = await db.select().from(schema.notionPages).where(eq(schema.notionPages.id, id));
   return row;
+}
+
+/** The link of a page, and optionally record its two sides as in step the way they are now. */
+export async function linkRecord(notionPageId: string, record?: "now") {
+  const where = eq(schema.taskLinks.notionPageId, notionPageId);
+  const [link] = await db.select().from(schema.taskLinks).where(where);
+  if (record) {
+    const [page, task] = [await cachedPage(link.notionPageId), await cachedTask(link.todoistTaskId)];
+    await recordInStep(link.id, { page, task });
+  }
+  return link;
+}
+
+/** Give a link the single hash that links had before each field was recorded. */
+export async function recordTheOldWay(notionPageId: string) {
+  const link = await linkRecord(notionPageId);
+  const page = await cachedPage(link.notionPageId);
+  const task = await cachedTask(link.todoistTaskId);
+  await db
+    .update(schema.taskLinks)
+    .set({ lastSyncHash: hashForPair(page, task) })
+    .where(eq(schema.taskLinks.id, link.id));
 }
 
 /** What the open dashboard does every 30 seconds. */
@@ -233,6 +259,8 @@ async function failOnAuditedErrors() {
 type DeliveryOptions = {
   /** For scenarios where one step is meant to fail. */
   allowErrors?: boolean;
+  /** What the event says besides which page or task it is about. */
+  data?: Record<string, unknown>;
 };
 
 async function deliver(
@@ -264,7 +292,7 @@ export async function todoistWebhook(event: string, taskId: string, options?: De
         .update(body)
         .digest("base64"),
     }),
-    { event_name: event, delivery: ++deliveries, event_data: { id: taskId } },
+    { event_name: event, delivery: ++deliveries, event_data: { id: taskId, ...options?.data } },
     options,
   );
 }
@@ -283,6 +311,7 @@ export async function notionWebhook(pageId: string, options?: DeliveryOptions) {
       id: `notion-event-${++deliveries}`,
       type: "page.properties_updated",
       entity: { id: pageId, type: "page" },
+      data: options?.data ?? {},
     },
     options,
   );

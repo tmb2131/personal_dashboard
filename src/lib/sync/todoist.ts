@@ -1,6 +1,9 @@
 import { TodoistApi } from "@doist/todoist-api-typescript";
 import { db, schema } from "@/lib/db";
-import { and, eq, notInArray, sql } from "drizzle-orm";
+import { incomingDiffers, takeIncoming } from "@/lib/db/upsert";
+import { and, eq, lte, notInArray } from "drizzle-orm";
+import { formatDateOnlyLocal } from "@/lib/date-utils";
+import { isTodoistNotFound } from "@/lib/sync/link-sync-rules";
 import { parseTodoistDue, type TodoistDueLike } from "@/lib/todoist-due";
 
 let _api: TodoistApi | null = null;
@@ -29,89 +32,87 @@ type TodoistProject = {
   parentId?: string | null;
   color?: string;
   isArchived?: boolean;
+  /** Only on personal projects. */
+  inboxProject?: boolean;
 };
 
-/**
- * Todoist inbox project id — the default destination for anything the dashboard
- * creates without a project of its own. The inbox flag is spelled differently
- * across API/SDK versions, so accept all three and fall back to the name.
- */
-export async function getInboxProjectId(): Promise<string> {
-  type Proj = TodoistProject & {
-    inbox_project?: boolean;
-    inboxProject?: boolean;
-    is_inbox_project?: boolean;
-    isInboxProject?: boolean;
-  };
-  const result = (await (api() as unknown as {
-    getProjects: () => Promise<Proj[] | { results: Proj[] }>;
-  }).getProjects()) as Proj[] | { results: Proj[] };
-  const list = Array.isArray(result) ? result : result.results;
-  const inbox = list.find(
-    (p) =>
-      p.inbox_project === true ||
-      p.inboxProject === true ||
-      p.is_inbox_project === true ||
-      p.isInboxProject === true ||
-      (p.name ?? "").trim().toLowerCase() === "inbox",
-  );
-  if (!inbox) throw new Error("Todoist inbox project not found");
-  return inbox.id;
+/** The most Todoist hands out per request. It answers with 50 unless asked for more. */
+const PAGE_SIZE = 200;
+
+/** Read a whole list, however many requests that takes. */
+async function readAll<T>(
+  readPage: (args: { cursor: string | null; limit: number }) => Promise<{
+    results: T[];
+    nextCursor: string | null;
+  }>,
+): Promise<T[]> {
+  const items: T[] = [];
+  let cursor: string | null = null;
+  do {
+    const page: { results: T[]; nextCursor: string | null } = await readPage({
+      cursor,
+      limit: PAGE_SIZE,
+    });
+    items.push(...page.results);
+    // A cursor that does not move would keep this going until the function is cut off.
+    cursor = page.nextCursor === cursor ? null : page.nextCursor;
+  } while (cursor);
+  return items;
 }
 
-/** Todoist project whose name matches exactly (trimmed, case-insensitive). */
-export async function getTodoistProjectIdByName(name: string): Promise<string> {
+/** Every project, straight from Todoist. */
+export async function fetchTodoistProjects(): Promise<TodoistProject[]> {
+  return readAll((args) => api().getProjects(args));
+}
+
+async function fetchAllTasks(): Promise<TodoistTask[]> {
+  return readAll((args) => api().getTasks(args));
+}
+
+/** The project with this name, give or take spaces around it and capitals. */
+export function findTodoistProject<P extends { name: string }>(
+  projects: P[],
+  name: string,
+): P | undefined {
   const want = name.trim().toLowerCase();
-  const result = (await (api() as unknown as {
-    getProjects: () => Promise<TodoistProject[] | { results: TodoistProject[] }>;
-  }).getProjects()) as TodoistProject[] | { results: TodoistProject[] };
-  const list = Array.isArray(result) ? result : result.results;
-  const match = list.find((p) => (p.name ?? "").trim().toLowerCase() === want);
+  return projects.find((p) => p.name.trim().toLowerCase() === want);
+}
+
+function inboxOf(projects: TodoistProject[]): TodoistProject {
+  const inbox = projects.find((p) => p.inboxProject) ?? findTodoistProject(projects, "Inbox");
+  if (!inbox) throw new Error("Todoist inbox project not found");
+  return inbox;
+}
+
+/** Where Todoist files anything that is created without a project of its own. */
+export async function getInboxProjectId(): Promise<string> {
+  return inboxOf(await fetchTodoistProjects()).id;
+}
+
+export async function getTodoistProjectIdByName(name: string): Promise<string> {
+  const match = findTodoistProject(await fetchTodoistProjects(), name);
   if (!match) throw new Error(`Todoist project named "${name.trim()}" not found`);
   return match.id;
 }
 
-async function fetchAllProjects(): Promise<TodoistProject[]> {
-  const out: TodoistProject[] = [];
-  // The SDK paginates internally; v7+ returns { results, nextCursor } shapes for some calls.
-  // We treat it generically to avoid version mismatches.
-  const result = (await (api() as unknown as {
-    getProjects: () => Promise<TodoistProject[] | { results: TodoistProject[] }>;
-  }).getProjects()) as TodoistProject[] | { results: TodoistProject[] };
-  if (Array.isArray(result)) out.push(...result);
-  else out.push(...result.results);
-  return out;
+/**
+ * Where tasks that belong to a Notion page live in Todoist: a project called
+ * "Notion". The dashboard reads the Todoist inbox as the "Personal" list, where a
+ * project's sub-tasks do not belong.
+ */
+export const MIRROR_PROJECT_NAME = "Notion";
+
+/**
+ * That project, or the inbox if somebody has renamed or deleted it. Looking it up
+ * by name with nothing to fall back on is what broke every write to Todoist when
+ * the "Personal" project was deleted.
+ */
+export function mirrorProjectOf(projects: TodoistProject[]): TodoistProject {
+  return findTodoistProject(projects, MIRROR_PROJECT_NAME) ?? inboxOf(projects);
 }
 
-async function fetchAllTasks(): Promise<TodoistTask[]> {
-  const out: TodoistTask[] = [];
-  let cursor: string | undefined;
-  let guard = 0;
-
-  while (true) {
-    const result = (await (api() as unknown as {
-      getTasks: (
-        args?: { cursor?: string },
-      ) => Promise<TodoistTask[] | { results: TodoistTask[]; nextCursor?: string | null }>;
-    }).getTasks(cursor ? { cursor } : undefined)) as
-      | TodoistTask[]
-      | { results: TodoistTask[]; nextCursor?: string | null };
-
-    if (Array.isArray(result)) {
-      out.push(...result);
-      break;
-    }
-
-    out.push(...result.results);
-    const nextCursor = typeof result.nextCursor === "string" ? result.nextCursor.trim() : "";
-    if (!nextCursor || nextCursor === cursor) break;
-
-    cursor = nextCursor;
-    guard++;
-    if (guard > 200) break;
-  }
-
-  return out;
+export async function getMirrorProject(): Promise<TodoistProject> {
+  return mirrorProjectOf(await fetchTodoistProjects());
 }
 
 function dueToDate(t: TodoistTask): Date | null {
@@ -138,38 +139,122 @@ export function mapTodoistTaskToRow(t: TodoistTask, updatedAt: Date) {
   };
 }
 
+const tasks = schema.todoistTasks;
+const projects = schema.todoistProjects;
+
 /**
- * True when the incoming row differs from the stored one on any field the
- * dashboard reads. Used as the `WHERE` on `ON CONFLICT DO UPDATE`, which makes
- * Postgres skip untouched rows and report the rest via `RETURNING`.
+ * The columns the dashboard reads. A task in which none of these changed is not
+ * written at all.
  *
  * This replaced a `SELECT *` over the whole table that ran on every 30s poll.
  * That read pulled the `raw` jsonb of every task purely to diff it in JS, and
  * was burning the project's entire monthly Neon transfer allowance in days.
  *
- * Two consequences worth keeping in mind:
- *
- * - `IS DISTINCT FROM`, not `<>`: most of these columns are nullable, and `<>`
- *   yields NULL (falsy) when either side is NULL, so a value being cleared
- *   upstream would not register as a change.
- * - `raw` is deliberately absent. Todoist's payload carries fields that differ
- *   on every poll, so including it would mark every row changed and undo the
- *   whole point. The `raw` subtree anything actually reads (`raw.due`) is
- *   shadowed by the scalar columns compared here, so a change that matters
- *   still lands.
+ * `raw` is deliberately absent. Todoist's payload carries fields that differ
+ * on every poll, so including it would mark every row changed and undo the
+ * whole point. The `raw` subtree anything actually reads (`raw.due`) is
+ * shadowed by the scalar columns compared here, so a change that matters
+ * still lands.
  */
-const todoistTaskFieldsDiffer = sql`
-  ${schema.todoistTasks.projectId} IS DISTINCT FROM excluded.project_id
-  OR ${schema.todoistTasks.parentId} IS DISTINCT FROM excluded.parent_id
-  OR ${schema.todoistTasks.content} IS DISTINCT FROM excluded.content
-  OR ${schema.todoistTasks.description} IS DISTINCT FROM excluded.description
-  OR ${schema.todoistTasks.dueDate} IS DISTINCT FROM excluded.due_date
-  OR ${schema.todoistTasks.dueString} IS DISTINCT FROM excluded.due_string
-  OR ${schema.todoistTasks.dueIsRecurring} IS DISTINCT FROM excluded.due_is_recurring
-  OR ${schema.todoistTasks.priority} IS DISTINCT FROM excluded.priority
-  OR ${schema.todoistTasks.checked} IS DISTINCT FROM excluded.checked
-  OR ${schema.todoistTasks.labels} IS DISTINCT FROM excluded.labels
-`;
+const TASK_CONTENT = {
+  projectId: tasks.projectId,
+  parentId: tasks.parentId,
+  content: tasks.content,
+  description: tasks.description,
+  dueDate: tasks.dueDate,
+  dueString: tasks.dueString,
+  dueIsRecurring: tasks.dueIsRecurring,
+  priority: tasks.priority,
+  checked: tasks.checked,
+  labels: tasks.labels,
+};
+
+/**
+ * Store tasks read from Todoist, and return the ids of those that are new or
+ * have changed.
+ *
+ * Leaving the others unwritten also preserves their `updatedAt`: reconcile
+ * tie-breaks conflicts by newer-side-wins, so that column must approximate when
+ * the task last changed rather than when it was last read.
+ *
+ * `readAt` is when the tasks were asked for. A row stored after that came from a
+ * webhook or a click that overtook this read, and what it holds is newer.
+ */
+export async function upsertTodoistTasks(
+  rows: ReturnType<typeof mapTodoistTaskToRow>[],
+  readAt: Date,
+): Promise<string[]> {
+  if (!rows.length) return [];
+  const changed = await db
+    .insert(tasks)
+    .values(rows)
+    .onConflictDoUpdate({
+      target: tasks.id,
+      set: takeIncoming({ ...TASK_CONTENT, raw: tasks.raw, updatedAt: tasks.updatedAt }),
+      setWhere: and(incomingDiffers(TASK_CONTENT), lte(tasks.updatedAt, readAt)),
+    })
+    .returning({ id: tasks.id });
+  return changed.map((row) => row.id);
+}
+
+async function upsertProjects(list: TodoistProject[], now: Date) {
+  if (!list.length) return;
+  await db
+    .insert(projects)
+    .values(
+      list.map((p) => ({
+        id: p.id,
+        name: p.name,
+        parentId: p.parentId ?? null,
+        color: p.color ?? null,
+        archived: Boolean(p.isArchived),
+        raw: p as unknown,
+        updatedAt: now,
+      })),
+    )
+    .onConflictDoUpdate({
+      target: projects.id,
+      set: takeIncoming({
+        name: projects.name,
+        parentId: projects.parentId,
+        color: projects.color,
+        archived: projects.archived,
+        raw: projects.raw,
+        updatedAt: projects.updatedAt,
+      }),
+    });
+}
+
+type AddTaskArgs = Parameters<TodoistApi["addTask"]>[0];
+
+/**
+ * Create a task and cache it.
+ *
+ * If it is to get a Notion page as well, make that one second. A webhook about the
+ * page can arrive before the two are linked, and by then this task is there for it
+ * to find.
+ */
+export async function addTodoistTask(args: AddTaskArgs) {
+  const readAt = new Date();
+  const row = mapTodoistTaskToRow(await api().addTask(args), new Date());
+  await upsertTodoistTasks([row], readAt);
+  return row;
+}
+
+/** How to say a due date when creating or updating a task: as a day or as a moment. */
+export function todoistDueArgs(
+  due: { value: Date; isDatetime: boolean } | null,
+): { dueDatetime: string } | { dueDate: string } | Record<string, never> {
+  if (!due) return {};
+  return due.isDatetime
+    ? { dueDatetime: due.value.toISOString() }
+    : { dueDate: formatDateOnlyLocal(due.value) };
+}
+
+export async function deleteTodoistTask(taskId: string) {
+  await api().deleteTask(taskId);
+  await deleteTodoistTaskCacheRow(taskId);
+}
 
 export type SyncTodoistResult = {
   projects: number;
@@ -179,94 +264,38 @@ export type SyncTodoistResult = {
 };
 
 export async function syncTodoist(): Promise<SyncTodoistResult> {
-  const [projects, tasks] = await Promise.all([fetchAllProjects(), fetchAllTasks()]);
+  const readAt = new Date();
+  const [allProjects, openTasks] = await Promise.all([fetchTodoistProjects(), fetchAllTasks()]);
   const now = new Date();
-  const changedTaskIds: string[] = [];
-  const completedTaskIds: string[] = [];
 
-  if (projects.length) {
-    await db
-      .insert(schema.todoistProjects)
-      .values(
-        projects.map((p) => ({
-          id: p.id,
-          name: p.name,
-          parentId: p.parentId ?? null,
-          color: p.color ?? null,
-          archived: Boolean(p.isArchived),
-          raw: p as unknown,
-          updatedAt: now,
-        })),
-      )
-      .onConflictDoUpdate({
-        target: schema.todoistProjects.id,
-        set: {
-          name: sql`excluded.name`,
-          parentId: sql`excluded.parent_id`,
-          color: sql`excluded.color`,
-          archived: sql`excluded.archived`,
-          raw: sql`excluded.raw`,
-          updatedAt: sql`excluded.updated_at`,
-        },
-      });
-  }
-
-  const taskRows = tasks.map((t) => mapTodoistTaskToRow(t, now));
-
-  if (taskRows.length) {
-    // `RETURNING` yields inserted rows plus rows the `setWhere` let through, and
-    // nothing else — so these ids *are* the changed set. Unchanged rows are never
-    // written, which also preserves their `updatedAt`: reconcile tie-breaks
-    // conflicts by newer-side-wins, so that column must approximate when the task
-    // last changed rather than when it was last polled.
-    const changed = await db
-      .insert(schema.todoistTasks)
-      .values(taskRows)
-      .onConflictDoUpdate({
-        target: schema.todoistTasks.id,
-        set: {
-          projectId: sql`excluded.project_id`,
-          parentId: sql`excluded.parent_id`,
-          content: sql`excluded.content`,
-          description: sql`excluded.description`,
-          dueDate: sql`excluded.due_date`,
-          dueString: sql`excluded.due_string`,
-          dueIsRecurring: sql`excluded.due_is_recurring`,
-          priority: sql`excluded.priority`,
-          checked: sql`excluded.checked`,
-          labels: sql`excluded.labels`,
-          raw: sql`excluded.raw`,
-          updatedAt: sql`excluded.updated_at`,
-        },
-        setWhere: todoistTaskFieldsDiffer,
-      })
-      .returning({ id: schema.todoistTasks.id });
-
-    changedTaskIds.push(...changed.map((row) => row.id));
-  }
+  await upsertProjects(allProjects, now);
+  const changedTaskIds = await upsertTodoistTasks(
+    openTasks.map((t) => mapTodoistTaskToRow(t, now)),
+    readAt,
+  );
 
   // Anything still open locally that the API no longer lists has been completed or
   // deleted. A repeating task isn't among them after a tick: it stays listed, with
-  // its next date.
+  // its next date. A task stored since the list was asked for is no evidence
+  // either way, because it may have been added in the meantime.
   // Guarded on a non-empty response: an API hiccup returning zero tasks would
   // otherwise mark the entire table complete and mirror that to Notion.
-  if (tasks.length) {
-    const completed = await db
-      .update(schema.todoistTasks)
-      .set({ checked: true, updatedAt: now })
-      .where(
-        and(
-          eq(schema.todoistTasks.checked, false),
-          notInArray(
-            schema.todoistTasks.id,
-            tasks.map((t) => t.id),
+  const completed = openTasks.length
+    ? await db
+        .update(tasks)
+        .set({ checked: true, updatedAt: now })
+        .where(
+          and(
+            eq(tasks.checked, false),
+            lte(tasks.updatedAt, readAt),
+            notInArray(
+              tasks.id,
+              openTasks.map((t) => t.id),
+            ),
           ),
-        ),
-      )
-      .returning({ id: schema.todoistTasks.id });
-
-    completedTaskIds.push(...completed.map((row) => row.id));
-  }
+        )
+        .returning({ id: tasks.id })
+    : [];
 
   await db
     .insert(schema.syncState)
@@ -280,10 +309,10 @@ export async function syncTodoist(): Promise<SyncTodoistResult> {
     });
 
   return {
-    projects: projects.length,
-    tasks: tasks.length,
+    projects: allProjects.length,
+    tasks: openTasks.length,
     changedTaskIds,
-    completedTaskIds,
+    completedTaskIds: completed.map((row) => row.id),
   };
 }
 
@@ -291,53 +320,37 @@ export async function syncTodoist(): Promise<SyncTodoistResult> {
 export async function syncTodoistTasksByIds(
   taskIds: string[],
   opt?: {
-    /** Task ids known to be completed (active GET may 404). */
+    /** Tasks Todoist has just reported as ticked. */
     assumedCompletedIds?: Set<string>;
   },
 ) {
-  const now = new Date();
   const results = { upserted: 0, assumedComplete: 0, deleted: 0, errors: [] as string[] };
-  const completed = opt?.assumedCompletedIds ?? new Set<string>();
-  const a = api();
 
   for (const id of taskIds) {
     try {
-      const t = await a.getTask(id);
-      const row = mapTodoistTaskToRow(t as unknown as TodoistTask, now);
-      await db
-        .insert(schema.todoistTasks)
-        .values(row)
-        .onConflictDoUpdate({
-          target: schema.todoistTasks.id,
-          set: {
-            projectId: sql`excluded.project_id`,
-            parentId: sql`excluded.parent_id`,
-            content: sql`excluded.content`,
-            description: sql`excluded.description`,
-            dueDate: sql`excluded.due_date`,
-            dueString: sql`excluded.due_string`,
-            dueIsRecurring: sql`excluded.due_is_recurring`,
-            priority: sql`excluded.priority`,
-            checked: sql`excluded.checked`,
-            labels: sql`excluded.labels`,
-            raw: sql`excluded.raw`,
-            updatedAt: sql`excluded.updated_at`,
-          },
-        });
+      const readAt = new Date();
+      const task = await api().getTask(id);
+      await upsertTodoistTasks([mapTodoistTaskToRow(task, new Date())], readAt);
       results.upserted++;
-    } catch {
-      if (completed.has(id)) {
-        await db
-          .update(schema.todoistTasks)
-          .set({ checked: true, updatedAt: now })
-          .where(eq(schema.todoistTasks.id, id));
-        results.assumedComplete++;
-      } else {
-        results.errors.push(id);
-      }
+    } catch (e) {
+      // A ticked task that can't be read back is finished all the same, unless it
+      // repeats. Then the tick moved it to its next date, and only Todoist knows
+      // which. The next poll finds out.
+      const finished = opt?.assumedCompletedIds?.has(id)
+        ? await db
+            .update(tasks)
+            .set({ checked: true, updatedAt: new Date() })
+            .where(
+              and(eq(tasks.id, id), isTodoistNotFound(e) ? undefined : eq(tasks.dueIsRecurring, false)),
+            )
+            .returning({ id: tasks.id })
+        : [];
+      if (finished.length) results.assumedComplete++;
+      else results.errors.push(id);
     }
   }
 
+  const now = new Date();
   await db
     .insert(schema.syncState)
     .values({ source: "todoist", lastIncrementalAt: now })
@@ -360,46 +373,18 @@ export async function deleteTodoistTaskCacheRow(taskId: string) {
 export async function syncTodoistProjectsByIds(projectIds: string[]) {
   const now = new Date();
   const results = { upserted: 0, missing: 0, errors: [] as string[] };
-  if (!projectIds.length) return results;
-  const a = api() as unknown as { getProject: (id: string) => Promise<TodoistProject> };
 
   for (const id of projectIds) {
     try {
-      const p = await a.getProject(id);
-      await db
-        .insert(schema.todoistProjects)
-        .values({
-          id: p.id,
-          name: p.name,
-          parentId: p.parentId ?? null,
-          color: p.color ?? null,
-          archived: Boolean(p.isArchived),
-          raw: p as unknown,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: schema.todoistProjects.id,
-          set: {
-            name: sql`excluded.name`,
-            parentId: sql`excluded.parent_id`,
-            color: sql`excluded.color`,
-            archived: sql`excluded.archived`,
-            raw: sql`excluded.raw`,
-            updatedAt: sql`excluded.updated_at`,
-          },
-        });
+      await upsertProjects([await api().getProject(id)], now);
       results.upserted++;
     } catch (e) {
-      const msg = (e as Error).message ?? "";
-      // 404 / not found → project was deleted upstream; mark archived locally.
-      if (/404|not[\s-]*found/i.test(msg)) {
-        await db
-          .update(schema.todoistProjects)
-          .set({ archived: true, updatedAt: now })
-          .where(eq(schema.todoistProjects.id, id));
+      // Deleted in Todoist.
+      if (isTodoistNotFound(e)) {
+        await markTodoistProjectArchived(id);
         results.missing++;
       } else {
-        results.errors.push(`${id}: ${msg}`);
+        results.errors.push(`${id}: ${(e as Error).message}`);
       }
     }
   }

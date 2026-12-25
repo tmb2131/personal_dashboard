@@ -18,7 +18,7 @@ import {
   writesTo,
 } from "@/test/sync-harness";
 import { describe, expect, it } from "vitest";
-import { quickAddAction, setTodoistTaskDueAction, updateProjectSubtaskAction } from "@/app/actions";
+import { quickAddAction, setTodoistTaskDueAction, updateTaskAction } from "@/app/actions";
 import { loadDashboard } from "@/lib/dashboard-data";
 
 installSyncHarness();
@@ -71,7 +71,7 @@ const datesWrittenToNotion = () =>
 describe("editing a timed sub-task on the dashboard", () => {
   it("keeps the time when only the title changes", async () => {
     await seedTimedCall();
-    await updateProjectSubtaskAction({ notionPageId: CALL, title: "Call the bank" });
+    await updateTaskAction({ notionPageId: CALL, title: "Call the bank" });
 
     expect(todoist.task("call")).toMatchObject({
       content: "Call the bank",
@@ -85,7 +85,7 @@ describe("editing a timed sub-task on the dashboard", () => {
   // be running the version that always sends the day.
   it("keeps the time when the form sends the unchanged day as well", async () => {
     await seedTimedCall();
-    await updateProjectSubtaskAction({ notionPageId: CALL, title: "Call the bank", dueDate: day(1) });
+    await updateTaskAction({ notionPageId: CALL, title: "Call the bank", dueDate: day(1) });
 
     expect(todoist.task("call").due?.date).toBe(`${day(1)}T15:00:00`);
     expect(datesWrittenToNotion()).toEqual([]);
@@ -93,11 +93,11 @@ describe("editing a timed sub-task on the dashboard", () => {
 
   it("leaves the notes alone unless they are part of the edit", async () => {
     await seedTimedCall();
-    await updateProjectSubtaskAction({ notionPageId: CALL, title: "Call the bank" });
+    await updateTaskAction({ notionPageId: CALL, title: "Call the bank" });
     expect(notion.page(CALL).notes).toBe("Ask about fees");
     expect(todoist.task("call").description).toBe("Ask about fees");
 
-    await updateProjectSubtaskAction({
+    await updateTaskAction({
       notionPageId: CALL,
       title: "Call the bank",
       description: "Ask about overdraft",
@@ -108,7 +108,7 @@ describe("editing a timed sub-task on the dashboard", () => {
 
   it("keeps the time of day when it moves to another day", async () => {
     await seedTimedCall();
-    await updateProjectSubtaskAction({ notionPageId: CALL, title: "Cal the bank", dueDate: day(3) });
+    await updateTaskAction({ notionPageId: CALL, title: "Cal the bank", dueDate: day(3) });
 
     const threePm = new Date(`${day(3)}T15:00:00+01:00`);
     expect(new Date(notion.page(CALL).date!.start)).toEqual(threePm);
@@ -118,7 +118,7 @@ describe("editing a timed sub-task on the dashboard", () => {
 
   it("clears the date on both sides when asked to", async () => {
     await seedTimedCall();
-    await updateProjectSubtaskAction({ notionPageId: CALL, title: "Cal the bank", dueDate: null });
+    await updateTaskAction({ notionPageId: CALL, title: "Cal the bank", dueDate: null });
 
     expect(todoist.task("call").due).toBeNull();
     expect(notion.page(CALL).date).toBeNull();
@@ -126,7 +126,7 @@ describe("editing a timed sub-task on the dashboard", () => {
 
   it("edits a sub-task that only exists in Notion", async () => {
     await seed({ pages: [{ id: CALL, title: "Cal the bank" }] });
-    await updateProjectSubtaskAction({ notionPageId: CALL, title: "Call the bank", dueDate: day(2) });
+    await updateTaskAction({ notionPageId: CALL, title: "Call the bank", dueDate: day(2) });
 
     expect(notion.page(CALL)).toMatchObject({ title: "Call the bank", date: { start: day(2) } });
     expect(writesTo("todoist")).toEqual([]);
@@ -154,7 +154,7 @@ describe("Notion date ranges", () => {
 
   it("survive a title edit", async () => {
     await seedOffsite();
-    await updateProjectSubtaskAction({ notionPageId: OFFSITE, title: "Team offsite", dueDate: day(3) });
+    await updateTaskAction({ notionPageId: OFFSITE, title: "Team offsite", dueDate: day(3) });
 
     expect(notion.page(OFFSITE)).toMatchObject({
       title: "Team offsite",

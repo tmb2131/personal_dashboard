@@ -6,6 +6,7 @@
 
 import { formatDateOnlyLocal } from "@/lib/date-utils";
 import { formatHHMM } from "@/lib/utils";
+import { changedSince, type PairField, type Side } from "@/lib/sync/link-record";
 import {
   IN_PROGRESS_LABEL,
   pairFieldsFromNotion,
@@ -18,20 +19,53 @@ import {
 } from "@/lib/sync/mappings";
 
 /**
- * The hash stored on a link whose two sides have never been compared, because
- * they were paired by title alone. No `hashForPair` result is ever empty.
+ * What a pair that has been in step before should look like on both sides now.
  *
- * Such a pair gets merged (`mergePairFields`) instead of mirrored.
+ * - Changed on one side: the other follows.
+ * - Changed on both: `leader` wins. That is the side the app heard from last.
+ * - Changed on neither, and different all the same: again `leader`, except that a
+ *   task that was done takes no edits, so then the page is ahead.
+ *
+ * A status the app has no name for (see `readOption`) reads as `null` here. It
+ * stays, until somebody changes the status in Todoist.
  */
-export const UNMERGED_LINK_HASH = "";
+export function resolvePair(
+  record: string,
+  page: NotionPage,
+  task: TodoistTask,
+  leader: Side,
+): PairFields {
+  const sides = { notion: pairFieldsFromNotion(page), todoist: pairFieldsFromTodoist(task) };
+  const changes = changedSince(record, page, task);
+  // New ticks have been passed on before it gets to this (see `isNewTick`), so this
+  // page is behind. The task says where it is now.
+  const pageIsBehind = isDoneButStillRepeating(page, task);
+
+  const whoSays = (field: PairField): Side => {
+    if (pageIsBehind && (field === "status" || field === "date")) return "todoist";
+    if (!changes) return leader;
+    const inNotion = changes.notion.has(field);
+    const inTodoist = changes.todoist.has(field);
+    if (inNotion !== inTodoist) return inNotion ? "notion" : "todoist";
+    if (inNotion) return leader;
+    const pageIsAhead = changes.taskWasDone || (field === "status" && page.status == null);
+    return pageIsAhead ? "notion" : leader;
+  };
+
+  return {
+    title: sides[whoSays("title")].title,
+    status: sides[whoSays("status")].status,
+    date: sides[whoSays("date")].date,
+    priority: sides[whoSays("priority")].priority,
+  };
+}
 
 /**
  * What a pair that was linked by title should look like on both sides.
  *
- * Mirroring lets the newer side win outright, which is right for a pair that
- * has been in step before: a blank field there means somebody cleared it. In a
- * pair that has only just met, a blank field means nobody ever filled it in, so
- * it must never erase what the other side knows.
+ * For a pair that has been in step before, a blank field means that somebody
+ * cleared it. In a pair that has only just met, it means nobody ever filled it in,
+ * so it must never erase what the other side knows.
  *
  * - A filled field beats a blank one.
  * - On the same day, a date with a time beats one without.
@@ -66,6 +100,27 @@ export function isDoneButStillRepeating(
   task: Pick<TodoistTask, "checked" | "dueIsRecurring">,
 ): boolean {
   return page.status === "Done" && task.dueIsRecurring && !task.checked;
+}
+
+/**
+ * Whether Done on the page of a repeating task is a tick Todoist has yet to hear
+ * about. If so, one occurrence gets completed there and the page follows the task
+ * to its next date.
+ *
+ * It isn't when the page said so all along. Nor is it when the task has gone to
+ * another date since: that occurrence is over, and completing it "again" would
+ * skip the next one.
+ */
+export function isNewTick(
+  record: string,
+  page: NotionPage,
+  task: TodoistTask,
+  leader: Side,
+): boolean {
+  if (!isDoneButStillRepeating(page, task)) return false;
+  const changes = changedSince(record, page, task);
+  if (!changes) return leader === "notion";
+  return changes.notion.has("status") && !changes.todoist.has("date");
 }
 
 /**
@@ -148,13 +203,13 @@ export function isNotionObjectNotFound(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "object_not_found";
 }
 
-/** The Todoist client's answer for a task that was deleted. */
-export function isTodoistTaskNotFound(error: unknown): boolean {
+/** The Todoist client's answer for a task or project that was deleted. */
+export function isTodoistNotFound(error: unknown): boolean {
   return (error as { httpStatusCode?: unknown } | null)?.httpStatusCode === 404;
 }
 
 /**
- * Cached To-Do rows a full Notion sync did not see, to be checked one by one.
+ * Cached Notion rows a full sync did not see, to be checked one by one.
  *
  * The data source query never returns trashed or deleted pages, and an upsert
  * cannot notice a row that stopped coming back. Without this, a page deleted
@@ -167,7 +222,7 @@ export function isTodoistTaskNotFound(error: unknown): boolean {
  * `limit` keeps those confirmations inside Notion's rate budget; the rows
  * missing longest go first.
  */
-export function selectVanishedTodoPageIds(args: {
+export function selectVanishedPageIds(args: {
   cached: { id: string; archived: boolean; lastSyncedAt: Date }[];
   seenIds: Set<string>;
   syncedBefore: Date;

@@ -1,9 +1,11 @@
 /**
- * Link-aware sync orchestration (M3): mirror Notion ↔ Todoist for paired tasks,
- * reconcile hashes on `task_links`, and leave audit trails.
+ * Link-aware sync orchestration (M3): keep each linked Notion page and Todoist
+ * task in step, and leave audit trails.
  *
- * Conflict policy: callers upsert the authoritative side first; this module pushes
- * the mirror side to match using `mappings.ts`.
+ * A link remembers what both sides said when they last agreed (`link-record.ts`).
+ * So an edit on one side goes to the other, whichever side the app was told about.
+ * The direction of a mirror only decides who wins where both changed the same
+ * field. Callers store what they heard first; this module works from the cache.
  *
  * Repeating tasks need care in both directions. Notion can't show that a task
  * repeats, so nothing said there may end the repetition. And Todoist never
@@ -13,8 +15,8 @@
  */
 
 import { TodoistApi } from "@doist/todoist-api-typescript";
-import { and, eq, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
-import { formatDateOnlyLocal, rangeEndAfterMove } from "@/lib/date-utils";
+import { and, eq, isNull, lt, ne, or, type SQL } from "drizzle-orm";
+import { rangeEndAfterMove } from "@/lib/date-utils";
 import { db, schema } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
 import {
@@ -22,21 +24,28 @@ import {
   pairFieldsFromNotion,
   pairFieldsFromTodoist,
   PRIORITY_NOTION_TO_TODOIST,
-  syncHash,
-  todoistCheckedFromNotion,
   type NotionPage,
   type PairFields,
   type TodoistTask,
 } from "@/lib/sync/mappings";
 import {
+  isInStep,
+  NEW_LINK_HASH,
+  recordOf,
+  UNMERGED_LINK_HASH,
+  type PairField,
+  type Side,
+} from "@/lib/sync/link-record";
+import {
   isDoneButStillRepeating,
+  isNewTick,
   isNotionObjectNotFound,
   isRemovedInNotion,
-  isTodoistTaskNotFound,
+  isTodoistNotFound,
   mergePairFields,
+  resolvePair,
   shouldCloseTodoistForRemovedPage,
   todoistDueChange,
-  UNMERGED_LINK_HASH,
 } from "@/lib/sync/link-sync-rules";
 import {
   markNotionPagesGone,
@@ -45,7 +54,12 @@ import {
   updateNotionTodoStatus,
   type NotionTodoFieldUpdate,
 } from "@/lib/sync/notion";
-import { deleteTodoistTaskCacheRow, mapTodoistTaskToRow } from "@/lib/sync/todoist";
+import {
+  deleteTodoistTaskCacheRow,
+  mapTodoistTaskToRow,
+  todoistDueArgs,
+  upsertTodoistTasks,
+} from "@/lib/sync/todoist";
 import { moveTodoistOccurrence, readRecurrence } from "@/lib/sync/todoist-recurrence";
 
 function todoistToken(): string {
@@ -58,96 +72,70 @@ function todoistApi() {
   return new TodoistApi(todoistToken());
 }
 
-/** Todoist has no "In progress", so a label stands in for it. A done task keeps what it has. */
+/**
+ * Todoist has no "In progress", so a label stands in for it. A done task keeps what
+ * it has, and so does one whose page has a status the app doesn't know.
+ */
 function labelsForStatus(labels: string[], status: NotionPage["status"]): string[] {
   const wantLabel = status === "In progress";
-  if (status === "Done" || labels.includes(IN_PROGRESS_LABEL) === wantLabel) return labels;
+  if (status == null || status === "Done") return labels;
+  if (labels.includes(IN_PROGRESS_LABEL) === wantLabel) return labels;
   return wantLabel
     ? [...labels, IN_PROGRESS_LABEL]
     : labels.filter((l) => l !== IN_PROGRESS_LABEL);
 }
 
-export function hashForPair(page: NotionPage, task: TodoistTask): string {
-  return syncHash({
-    title: page.title,
-    status: page.status,
-    date: page.dateStart,
-    priority: page.priority,
-    categoryOrProjectId: page.categoryId ?? task.projectId ?? null,
-    todoist: {
-      content: task.content,
-      checked: task.checked,
-      dueDate: task.dueDate,
-      priority: task.priority,
-    },
-  });
-}
-
-/** Record a pair as in step. One that still has to be merged stays marked as such. */
-export async function refreshTaskLinkHash(linkId: string) {
-  const link = await findLink(eq(schema.taskLinks.id, linkId));
-  const pair = link && (await loadPair(link));
-  if (!link || !pair) return;
-  await setLinkHash(
-    linkId,
-    needsMerge(link, pair) ? UNMERGED_LINK_HASH : hashForPair(pair.page, pair.task),
-  );
-}
-
-async function setLinkHash(linkId: string, lastSyncHash: string) {
+async function setRecord(linkId: string, record: string) {
   await db
     .update(schema.taskLinks)
-    .set({ lastSyncHash, lastSyncAt: new Date(), pendingOrigin: null })
+    .set({ lastSyncHash: record, lastSyncAt: new Date(), pendingOrigin: null })
     .where(eq(schema.taskLinks.id, linkId));
 }
 
-/** Insert one `task_links` row after both sides exist in the DB (e.g. cross-post create). */
+/** Remember a pair as in step, the way its two sides are here. */
+export async function recordInStep(linkId: string, { page, task }: Pair) {
+  await setRecord(linkId, recordOf(pairFieldsFromNotion(page), pairFieldsFromTodoist(task)));
+}
+
+/**
+ * Link a page and a task, one of which was just made from the other.
+ *
+ * Follow this with a mirror led by the original. That is what compares the two and
+ * records them as in step, and it takes along whatever was edited in the meantime.
+ *
+ * A webhook about the new row can get here first and link the two by their title.
+ * That is fine, as long as it is the same pair.
+ */
 export async function insertTaskLinkForPair(
   notionPageId: string,
   todoistTaskId: string,
-): Promise<{ linkId: string }> {
-  const [page] = await db.select().from(schema.notionPages).where(eq(schema.notionPages.id, notionPageId));
-  const [task] = await db.select().from(schema.todoistTasks).where(eq(schema.todoistTasks.id, todoistTaskId));
-  if (!page || !task) throw new Error("Missing Notion page or Todoist task for link");
-  const h = hashForPair(page as NotionPage, task as TodoistTask);
-  const linkId = crypto.randomUUID();
-  await db.insert(schema.taskLinks).values({
-    id: linkId,
-    notionPageId,
-    todoistTaskId,
-    lastSyncHash: h,
-    lastSyncAt: new Date(),
-    pendingOrigin: "dashboard",
-  });
-  await refreshTaskLinkHash(linkId);
-  return { linkId };
+): Promise<void> {
+  const inserted = await db
+    .insert(schema.taskLinks)
+    .values({
+      id: crypto.randomUUID(),
+      notionPageId,
+      todoistTaskId,
+      lastSyncHash: NEW_LINK_HASH,
+      lastSyncAt: new Date(),
+      pendingOrigin: null,
+    })
+    .onConflictDoNothing()
+    .returning({ id: schema.taskLinks.id });
+  if (inserted.length) return;
+
+  const pair = and(
+    eq(schema.taskLinks.notionPageId, notionPageId),
+    eq(schema.taskLinks.todoistTaskId, todoistTaskId),
+  );
+  if (!(await findLink(pair))) throw new Error("One of these tasks is already linked to another one");
 }
 
-const TODOIST_TASK_UPSERT_SET = {
-  projectId: sql`excluded.project_id`,
-  parentId: sql`excluded.parent_id`,
-  content: sql`excluded.content`,
-  description: sql`excluded.description`,
-  dueDate: sql`excluded.due_date`,
-  dueString: sql`excluded.due_string`,
-  dueIsRecurring: sql`excluded.due_is_recurring`,
-  priority: sql`excluded.priority`,
-  checked: sql`excluded.checked`,
-  labels: sql`excluded.labels`,
-  raw: sql`excluded.raw`,
-  updatedAt: sql`excluded.updated_at`,
-} as const;
-
+/** Read a task back from Todoist and store it. */
 async function refetchAndUpsertTodoistTask(api: TodoistApi, todoistTaskId: string) {
-  const fresh = await api.getTask(todoistTaskId);
-  const row = mapTodoistTaskToRow(
-    fresh as unknown as Parameters<typeof mapTodoistTaskToRow>[0],
-    new Date(),
-  );
-  await db.insert(schema.todoistTasks).values(row).onConflictDoUpdate({
-    target: schema.todoistTasks.id,
-    set: TODOIST_TASK_UPSERT_SET,
-  });
+  const readAt = new Date();
+  const row = mapTodoistTaskToRow(await api.getTask(todoistTaskId), new Date());
+  await upsertTodoistTasks([row], readAt);
   return row;
 }
 
@@ -163,57 +151,63 @@ async function findLink(where: SQL | undefined): Promise<TaskLinkRow | undefined
 async function loadPair(
   link: Pick<TaskLinkRow, "notionPageId" | "todoistTaskId">,
 ): Promise<Pair | null> {
-  const [page] = await db
-    .select()
-    .from(schema.notionPages)
-    .where(eq(schema.notionPages.id, link.notionPageId));
-  const [task] = await db
-    .select()
-    .from(schema.todoistTasks)
-    .where(eq(schema.todoistTasks.id, link.todoistTaskId));
+  const [[page], [task]] = await Promise.all([
+    db.select().from(schema.notionPages).where(eq(schema.notionPages.id, link.notionPageId)),
+    db.select().from(schema.todoistTasks).where(eq(schema.todoistTasks.id, link.todoistTaskId)),
+  ]);
   return page && task ? { page, task } : null;
 }
 
 // ---------- Writing one side ----------
 
-/**
- * Bring an open Todoist task in line with `wanted`, cached row included.
- * Resolves with the names of the fields that changed; none means nothing was sent.
- */
+type Written = {
+  /** What was changed. Empty means that nothing was sent. */
+  fields: PairField[];
+  /**
+   * What this side says now, as far as this run knows. A field that was not written
+   * is as it was when the run looked. Should it turn out to read differently, then
+   * that is somebody's edit, and it still has to go across.
+   */
+  says: PairFields;
+};
+
+const only = (fields: PairField[], from: PairFields): Partial<PairFields> =>
+  Object.fromEntries(fields.map((field) => [field, from[field]]));
+
+/** Bring an open Todoist task in line with `wanted`, cached row included. */
 async function writeTodoistFields(
   api: TodoistApi,
   task: TodoistTask,
   wanted: PairFields,
-): Promise<string[]> {
+): Promise<Written> {
+  const says = pairFieldsFromTodoist(task);
   const args: Record<string, unknown> = {};
-  const changed: string[] = [];
+  const fields: PairField[] = [];
 
   if (wanted.title !== task.content) {
     args.content = wanted.title;
-    changed.push("content");
+    fields.push("title");
   }
   const priority = wanted.priority ? PRIORITY_NOTION_TO_TODOIST[wanted.priority] : 1;
   if (priority !== task.priority) {
     args.priority = priority;
-    changed.push("priority");
+    fields.push("priority");
   }
   const labels = labelsForStatus(task.labels, wanted.status);
   if (labels !== task.labels) {
     args.labels = labels;
-    changed.push("labels");
+    fields.push("status");
   }
 
-  // The API takes a day (`dueDate`), a moment (`dueDatetime`) or "no date".
   const recurrence = readRecurrence(task);
   let due = todoistDueChange(wanted.date, task);
   // Moving a repeating task means sending its rule along. Without one, leave it be.
   if (due?.kind === "move" && !recurrence.ruleString) due = null;
-  if (due) changed.push("due");
+  if (due) fields.push("date");
   if (due?.kind === "clear") args.dueString = "no date";
-  else if (due?.kind === "set" && due.isDatetime) args.dueDatetime = due.value.toISOString();
-  else if (due?.kind === "set") args.dueDate = formatDateOnlyLocal(due.value);
+  else if (due?.kind === "set") Object.assign(args, todoistDueArgs(due));
 
-  if (!changed.length) return changed;
+  if (!fields.length) return { fields, says };
   if (Object.keys(args).length) await api.updateTask(task.id, args as never);
   if (due?.kind === "move") {
     await moveTodoistOccurrence({
@@ -223,28 +217,26 @@ async function writeTodoistFields(
       recurrence,
     });
   }
-  await refetchAndUpsertTodoistTask(api, task.id);
-  return changed;
+  // Todoist may have tidied up what it was sent, so go by what it made of it.
+  const stored = pairFieldsFromTodoist(await refetchAndUpsertTodoistTask(api, task.id));
+  return { fields, says: { ...says, ...only(fields, stored) } };
 }
 
-/**
- * Bring a Notion page in line with `wanted`, cached row included, in one request.
- * Resolves with the names of the fields that changed; none means nothing was sent.
- */
-async function writeNotionFields(page: NotionPage, wanted: PairFields): Promise<string[]> {
-  const fields: NotionTodoFieldUpdate = {};
+/** Bring a Notion page in line with `wanted`, cached row included, in one request. */
+async function writeNotionFields(
+  page: NotionPage,
+  wanted: PairFields,
+  { repeats }: { repeats: boolean },
+): Promise<Written> {
+  const says = pairFieldsFromNotion(page);
+  const update: NotionTodoFieldUpdate = {};
   const cachePatch: Partial<NotionPage> = {};
-  const changed: string[] = [];
+  const fields: PairField[] = [];
 
   if (wanted.title !== page.title) {
-    fields.title = wanted.title;
+    update.title = wanted.title;
     cachePatch.title = wanted.title;
-    changed.push("title");
-  }
-  if (wanted.status != null && wanted.status !== page.status) {
-    fields.status = wanted.status;
-    cachePatch.status = wanted.status;
-    changed.push("status");
+    fields.push("title");
   }
   const sameDate = wanted.date
     ? page.dateStart?.getTime() === wanted.date.value.getTime() &&
@@ -258,25 +250,40 @@ async function writeNotionFields(page: NotionPage, wanted: PairFields): Promise<
         { start: page.dateStart, end: page.dateEnd, isDatetime: page.dateIsDatetime },
         { start: wanted.date.value, isDatetime: wanted.date.isDatetime },
       );
-    fields.date = wanted.date && { ...wanted.date, end };
+    update.date = wanted.date && { ...wanted.date, end };
     cachePatch.dateStart = wanted.date?.value ?? null;
     cachePatch.dateEnd = end;
     cachePatch.dateIsDatetime = wanted.date?.isDatetime ?? false;
-    changed.push("date");
+    fields.push("date");
+  }
+  // "No status" is what a status looks like that the app has no name for. A page
+  // that has one is open, so telling it that would only wipe it.
+  const sameStatus =
+    wanted.status === page.status ||
+    wanted.status == null ||
+    (page.status == null && wanted.status === "Not started");
+  // On its next date a repeating task is open. Say so even if the page seems to be
+  // that already: it may have been ticked without the app having heard of it.
+  const isNextOccurrence = repeats && !sameDate && wanted.status != null;
+  if (!sameStatus || isNextOccurrence) {
+    update.status = wanted.status;
+    cachePatch.status = wanted.status;
+    fields.push("status");
   }
   if (wanted.priority !== page.priority) {
-    fields.priority = wanted.priority;
+    update.priority = wanted.priority;
     cachePatch.priority = wanted.priority;
-    changed.push("priority");
+    fields.push("priority");
   }
 
-  if (!changed.length) return changed;
-  await updateNotionTodoFields(page.id, fields);
+  if (!fields.length) return { fields, says };
+  await updateNotionTodoFields(page.id, update);
+  const now = new Date();
   await db
     .update(schema.notionPages)
-    .set({ ...cachePatch, updatedAt: new Date() })
+    .set({ ...cachePatch, updatedAt: now, lastSyncedAt: now })
     .where(eq(schema.notionPages.id, page.id));
-  return changed;
+  return { fields, says: { ...says, ...only(fields, wanted) } };
 }
 
 // ---------- Completing and reopening ----------
@@ -287,8 +294,16 @@ async function writeNotionFields(page: NotionPage, wanted: PairFields): Promise<
  */
 async function completeTodoistTask(
   api: TodoistApi,
-  task: Pick<TodoistTask, "id" | "dueIsRecurring">,
+  task: Pick<TodoistTask, "id" | "dueIsRecurring" | "dueDate">,
 ): Promise<boolean> {
+  if (task.dueIsRecurring) {
+    // The tick was for the occurrence the app knows about. If Todoist has gone to
+    // another date since, that one was ticked there too, or moved. Completing the
+    // task now would skip an occurrence nobody has ticked.
+    const now = await refetchAndUpsertTodoistTask(api, task.id);
+    if (now.checked) return false;
+    if (now.dueDate?.getTime() !== task.dueDate?.getTime()) return true;
+  }
   await api.closeTask(task.id);
 
   // From here on it is completed, and callers must not hear otherwise: trying
@@ -324,7 +339,7 @@ async function reopenTodoistTask(api: TodoistApi, taskId: string): Promise<boole
     const { checked } = await refetchAndUpsertTodoistTask(api, taskId);
     if (!checked) return true;
   } catch (e) {
-    if (!isTodoistTaskNotFound(e)) throw e;
+    if (!isTodoistNotFound(e)) throw e;
   }
   await db.delete(schema.taskLinks).where(eq(schema.taskLinks.todoistTaskId, taskId));
   await deleteTodoistTaskCacheRow(taskId);
@@ -386,10 +401,7 @@ async function clearPending(linkId: string) {
  * may date from just before another run moved it on.
  */
 async function isPageStillDone(notionPageId: string): Promise<boolean> {
-  const { errors } = await syncNotionEntitiesByIds(
-    [notionPageId],
-    new Map([[notionPageId, "todo"]]),
-  );
+  const { errors } = await syncNotionEntitiesByIds([notionPageId]);
   const [page] = await db
     .select()
     .from(schema.notionPages)
@@ -437,13 +449,13 @@ async function movePageOn(link: TaskLinkRow): Promise<boolean> {
   const pair = await loadPair(link);
   if (!pair) return false;
   const { status, date } = pairFieldsFromTodoist(pair.task);
-  const changedFields = await writeNotionFields(pair.page, {
-    ...pairFieldsFromNotion(pair.page),
-    status,
-    date,
-  });
-  if (changedFields.length) await auditNotionWrite(link, changedFields);
-  return changedFields.length > 0;
+  const { fields } = await writeNotionFields(
+    pair.page,
+    { ...pairFieldsFromNotion(pair.page), status, date },
+    { repeats: true },
+  );
+  if (fields.length) await auditNotionWrite(link, fields);
+  return fields.length > 0;
 }
 
 /**
@@ -489,7 +501,7 @@ export async function catchUpPagesLeftOnDone(): Promise<number> {
         continue;
       }
       const pair = await loadPair(link);
-      const recordedInStep = pair && hashForPair(pair.page, pair.task) === link.lastSyncHash;
+      const recordedInStep = pair && isInStep(link.lastSyncHash, pair.page, pair.task);
       if (recordedInStep && (await mirrorNotionFromTodoist(link.todoistTaskId))) caughtUp++;
     } catch {
       // The mirror has logged it, and the mark on the link brings it back next time.
@@ -498,7 +510,7 @@ export async function catchUpPagesLeftOnDone(): Promise<number> {
   return caughtUp;
 }
 
-function auditNotionWrite(link: TaskLinkRow, changedFields: string[]) {
+function auditNotionWrite(link: TaskLinkRow, changedFields: PairField[]) {
   return logAudit({
     source: "orchestrator",
     op: "notion.fields_from_todoist",
@@ -513,30 +525,8 @@ function auditNotionWrite(link: TaskLinkRow, changedFields: string[]) {
 // ---------- Mirroring a pair ----------
 
 /** See `UNMERGED_LINK_HASH`. Once either side is done there is nothing left to merge. */
-function needsMerge(link: TaskLinkRow, { page, task }: Pair): boolean {
-  return link.lastSyncHash === UNMERGED_LINK_HASH && page.status !== "Done" && !task.checked;
-}
-
-/**
- * First contact between two rows that were linked by title: fill in on each side
- * what only the other one knows. If this fails halfway the link stays unmerged,
- * and the next pass, whichever way it goes, picks it up again.
- */
-async function mergeNewPair(link: TaskLinkRow, { page, task }: Pair): Promise<boolean> {
-  const merged = mergePairFields(page, task);
-  const todoistFields = await writeTodoistFields(todoistApi(), task, merged);
-  const notionFields = await writeNotionFields(page, merged);
-  const wrote = todoistFields.length > 0 || notionFields.length > 0;
-  if (wrote) {
-    await logAudit({
-      source: "orchestrator",
-      op: "pair_merged",
-      payload: { notionPageId: page.id, todoistTaskId: task.id, todoistFields, notionFields },
-    });
-  }
-  const after = await loadPair(link);
-  if (after) await setLinkHash(link.id, hashForPair(after.page, after.task));
-  return wrote;
+function needsMerge(record: string, { page, task }: Pair): boolean {
+  return record === UNMERGED_LINK_HASH && page.status !== "Done" && !task.checked;
 }
 
 /**
@@ -552,106 +542,117 @@ async function settleRemovedNotionPage(
 ): Promise<boolean> {
   if (!shouldCloseTodoistForRemovedPage(task)) {
     // Nothing to write. An in-flight marker still has to clear, or the next pass retries.
-    if (link.pendingOrigin != null) await refreshTaskLinkHash(link.id);
+    if (link.pendingOrigin != null) await clearPending(link.id);
     return false;
   }
-  try {
-    await completeTodoistTask(todoistApi(), task);
-    await logAudit({
-      source: "orchestrator",
-      op: "todoist.close_from_notion_archived",
-      payload: { notionPageId: link.notionPageId, todoistTaskId: link.todoistTaskId, reason },
-    });
-    await refreshTaskLinkHash(link.id);
-    return true;
-  } catch (e) {
-    await logAudit({
-      source: "orchestrator",
-      op: "mirrorTodoistFromNotion_error",
-      payload: { notionPageId: link.notionPageId },
-      error: (e as Error).message,
-    });
-    throw e;
-  }
+  await completeTodoistTask(todoistApi(), task);
+  await logAudit({
+    source: "orchestrator",
+    op: "todoist.close_from_notion_archived",
+    payload: { notionPageId: link.notionPageId, todoistTaskId: link.todoistTaskId, reason },
+  });
+  // Closed because its page went, not because it was finished. If the page comes
+  // back, the task is to become whatever the page says then.
+  await setRecord(link.id, NEW_LINK_HASH);
+  return true;
 }
 
 /**
- * After Notion is authoritative in DB: sync Todoist completion, labels, title, due, priority.
- * Resolves `true` when it wrote to Todoist, so callers can count real repairs only.
+ * Compare both sides with what the link remembers, take across what has changed,
+ * and remember the outcome. Resolves `true` if anything was written.
+ *
+ * Todoist goes first. Its half of a Done comes last there, because a done task
+ * takes no more edits.
  */
-export async function mirrorTodoistFromNotion(notionPageId: string): Promise<boolean> {
-  const link = await findLink(eq(schema.taskLinks.notionPageId, notionPageId));
-  const pair = link && (await loadPair(link));
-  if (!link || !pair) return false;
-  const { page, task } = pair;
+async function settleFields(link: TaskLinkRow, leader: Side): Promise<boolean> {
+  const api = todoistApi();
+  let record = link.lastSyncHash;
+  let wrote = false;
 
-  // Checked before the echo short-circuit below: the hash has no archived or
-  // ignore bit, so archiving a page changes no hashed field, and the
-  // short-circuit used to swallow the close.
-  if (isRemovedInNotion(page)) {
-    return settleRemovedNotionPage(link, task, page.archived ? "archived" : "ignored");
-  }
+  // Writing to Todoist reads the task back, which can turn up an edit that no
+  // webhook has mentioned yet. The second round takes that one across.
+  for (let round = 1; round <= 2; round++) {
+    const pair = await loadPair(link);
+    if (!pair || isRemovedInNotion(pair.page)) break;
+    const { page, task } = pair;
+    if (round === 2 && (isInStep(record, page, task) || isNewTick(record, page, task, leader))) {
+      break;
+    }
 
-  // Echo short-circuit: if both sides already match the hash and there's no in-flight write,
-  // a webhook fired by our own previous push has nothing to do.
-  if (link.pendingOrigin == null && hashForPair(page, task) === link.lastSyncHash) {
-    return false;
-  }
-
-  try {
-    const api = todoistApi();
-    const payload = { notionPageId, todoistTaskId: link.todoistTaskId };
-    let wrote = false;
-
-    const wantChecked = todoistCheckedFromNotion(page);
-    if (isDoneButStillRepeating(page, task) || link.pendingOrigin === "todoist") {
-      const tick = await passOnTick(link, task, "notion");
-      if (tick === "in-hand") return false;
-      if (tick === "outdated") return await mirrorTodoistFromNotion(notionPageId);
-      if (tick === "moved-on") await movePageOn(link);
-      wrote = true;
-      await logAudit({
+    const merging = needsMerge(record, pair);
+    const wanted = merging ? mergePairFields(page, task) : resolvePair(record, page, task, leader);
+    const wantDone = wanted.status === "Done";
+    const audit = (op: string, details?: object) =>
+      logAudit({
         source: "orchestrator",
-        op: "todoist.close_from_notion",
-        payload: { ...payload, tick },
+        op,
+        payload: { notionPageId: page.id, todoistTaskId: task.id, ...details },
       });
-    } else if (wantChecked !== task.checked) {
+
+    if (task.checked && !wantDone) {
       wrote = true;
-      if (wantChecked) {
-        await completeTodoistTask(api, task);
-        await logAudit({ source: "orchestrator", op: "todoist.close_from_notion", payload });
-      } else if (await reopenTodoistTask(api, task.id)) {
-        await logAudit({ source: "orchestrator", op: "todoist.reopen_from_notion", payload });
-      }
+      if (!(await reopenTodoistTask(api, task.id))) return true;
+      await audit("todoist.reopen_from_notion");
+    }
+    const todoist: Written =
+      task.checked && wantDone
+        ? { fields: [], says: pairFieldsFromTodoist(task) }
+        : await writeTodoistFields(api, { ...task, checked: false }, wanted);
+    if (todoist.fields.length && !merging) {
+      await audit("todoist.fields_from_notion", { changedFields: todoist.fields });
+    }
+    if (wantDone && !task.checked) {
+      wrote = true;
+      await completeTodoistTask(api, task);
+      todoist.says.status = "Done";
+      await audit("todoist.close_from_notion");
     }
 
-    const current = await loadPair(link);
-    if (current && needsMerge(link, current)) {
-      return (await mergeNewPair(link, current)) || wrote;
-    }
-    if (current && !current.task.checked) {
-      const changedFields = await writeTodoistFields(
-        api,
-        current.task,
-        pairFieldsFromNotion(current.page),
-      );
-      if (changedFields.length) {
-        wrote = true;
-        await logAudit({
-          source: "orchestrator",
-          op: "todoist.fields_from_notion",
-          payload: { ...payload, changedFields },
+    const notion = await writeNotionFields(page, wanted, { repeats: task.dueIsRecurring });
+    if (notion.fields.length && !merging) await auditNotionWrite(link, notion.fields);
+
+    if (todoist.fields.length || notion.fields.length) {
+      wrote = true;
+      if (merging) {
+        await audit("pair_merged", {
+          todoistFields: todoist.fields,
+          notionFields: notion.fields,
         });
       }
     }
+    record = recordOf(notion.says, todoist.says);
+    await setRecord(link.id, record);
+  }
+  return wrote;
+}
 
-    await refreshTaskLinkHash(link.id);
-    return wrote;
+/**
+ * Run `work` on a pair. If it fails because the page is gone, record that and
+ * settle the pair like any removed page, instead of failing on every pass. Any
+ * other failure is logged and passed on.
+ */
+async function onPair(
+  link: TaskLinkRow,
+  leader: Side,
+  work: () => Promise<boolean>,
+): Promise<boolean> {
+  const payload = { notionPageId: link.notionPageId, todoistTaskId: link.todoistTaskId };
+  try {
+    try {
+      return await work();
+    } catch (e) {
+      const pair = isNotionObjectNotFound(e) && (await loadPair(link));
+      if (!pair) throw e;
+      await markNotionPagesGone([link.notionPageId]);
+      await logAudit({ source: "orchestrator", op: "notion.page_gone", payload });
+      await settleRemovedNotionPage(link, pair.task, "deleted");
+      return true;
+    }
   } catch (e) {
     await logAudit({
       source: "orchestrator",
-      op: "mirrorTodoistFromNotion_error",
-      payload: { notionPageId },
+      op: leader === "notion" ? "mirrorTodoistFromNotion_error" : "mirrorNotionFromTodoist_error",
+      payload,
       error: (e as Error).message,
     });
     throw e;
@@ -659,69 +660,70 @@ export async function mirrorTodoistFromNotion(notionPageId: string): Promise<boo
 }
 
 /**
- * After Todoist is authoritative in DB: sync Notion status, title, due, priority.
- * Resolves `true` when it changed anything, so callers can count real repairs only.
+ * Bring a linked pair in step. What was edited on one side goes to the other, and
+ * `leader` wins where both were. Resolves `true` if anything was written, so that
+ * callers can count real repairs only.
  */
-export async function mirrorNotionFromTodoist(todoistTaskId: string): Promise<boolean> {
-  const link = await findLink(eq(schema.taskLinks.todoistTaskId, todoistTaskId));
+async function bringInStep(link: TaskLinkRow | undefined, leader: Side): Promise<boolean> {
   const pair = link && (await loadPair(link));
   if (!link || !pair) return false;
   const { page, task } = pair;
 
-  // A removed page takes no writes: Notion refuses edits to trashed pages and a
-  // deleted one is not there. The pair settles the same way whichever side
-  // moved last.
-  if (isRemovedInNotion(page)) {
-    return settleRemovedNotionPage(link, task, page.archived ? "archived" : "ignored");
-  }
+  return onPair(link, leader, async () => {
+    // Checked before the record is, which has nothing to say about a page being
+    // archived or ignored. A removed page takes no writes: Notion refuses edits to
+    // trashed pages, and a deleted one is not there.
+    if (isRemovedInNotion(page)) {
+      return settleRemovedNotionPage(link, task, page.archived ? "archived" : "ignored");
+    }
 
-  // Todoist decides here, and it says this task has another occurrence to come.
-  // A page left on Done is behind, even if the link was once recorded that way.
-  const pageIsBehind = isDoneButStillRepeating(page, task);
-  if (
-    link.pendingOrigin == null &&
-    !pageIsBehind &&
-    hashForPair(page, task) === link.lastSyncHash
-  ) {
-    return false;
-  }
+    // Todoist decides here, and it says this task has another occurrence to come.
+    // A page left on Done is behind, even if the link was once recorded that way.
+    const pageIsBehind = leader === "todoist" && isDoneButStillRepeating(page, task);
+    // Nothing has changed since. That is also how the echo of our own write looks.
+    if (
+      link.pendingOrigin == null &&
+      !pageIsBehind &&
+      isInStep(link.lastSyncHash, page, task)
+    ) {
+      return false;
+    }
 
-  try {
     // The run that is passing on a tick may still have a new title or priority to
     // take from the page to Todoist. Bring the page along, and leave the rest to it.
-    if (isTickInHand(link)) return await movePageOn(link);
+    if (leader === "todoist" && isTickInHand(link)) return movePageOn(link);
 
-    if (needsMerge(link, pair)) return await mergeNewPair(link, pair);
-
-    // So that this Done isn't taken for a new tick, should Notion refuse the update.
-    if (pageIsBehind) await claimTick(link.id);
-
-    const changedFields = await writeNotionFields(page, pairFieldsFromTodoist(task));
-    if (changedFields.length) await auditNotionWrite(link, changedFields);
-    await refreshTaskLinkHash(link.id);
-    return changedFields.length > 0;
-  } catch (e) {
-    if (isNotionObjectNotFound(e)) {
-      // Deleted in Notion without the cache hearing about it. Record that and
-      // settle the pair like any removed page, instead of failing here on
-      // every pass.
-      await markNotionPagesGone([link.notionPageId]);
+    let ticked = false;
+    if (link.pendingOrigin === "todoist" || isNewTick(link.lastSyncHash, page, task, leader)) {
+      const tick = await passOnTick(link, task, "notion");
+      if (tick === "in-hand") return false;
+      if (tick === "outdated") {
+        return bringInStep(await findLink(eq(schema.taskLinks.id, link.id)), leader);
+      }
+      if (tick === "moved-on") await movePageOn(link);
       await logAudit({
         source: "orchestrator",
-        op: "notion.page_gone",
-        payload: { notionPageId: link.notionPageId, todoistTaskId },
+        op: "todoist.close_from_notion",
+        payload: { notionPageId: page.id, todoistTaskId: task.id, tick },
       });
-      await settleRemovedNotionPage(link, task, "deleted");
-      return true;
+      ticked = true;
+    } else if (isDoneButStillRepeating(page, task)) {
+      // So that this Done isn't taken for a new tick, should Notion refuse the update.
+      await claimTick(link.id);
     }
-    await logAudit({
-      source: "orchestrator",
-      op: "mirrorNotionFromTodoist_error",
-      payload: { todoistTaskId },
-      error: (e as Error).message,
-    });
-    throw e;
-  }
+
+    return (await settleFields(link, leader)) || ticked;
+  });
+}
+
+/** Bring a pair in step after something happened to its Notion page. */
+export async function mirrorTodoistFromNotion(notionPageId: string): Promise<boolean> {
+  return bringInStep(await findLink(eq(schema.taskLinks.notionPageId, notionPageId)), "notion");
+}
+
+/** Bring a pair in step after something happened to its Todoist task. */
+export async function mirrorNotionFromTodoist(todoistTaskId: string): Promise<boolean> {
+  return bringInStep(await findLink(eq(schema.taskLinks.todoistTaskId, todoistTaskId)), "todoist");
 }
 
 /**
@@ -758,7 +760,8 @@ export async function settleDeletedTodoistTask(todoistTaskId: string): Promise<v
     .update(schema.todoistTasks)
     .set({ checked: true, updatedAt: new Date() })
     .where(eq(schema.todoistTasks.id, todoistTaskId));
-  await refreshTaskLinkHash(link.id);
+  const settled = await loadPair(link);
+  if (settled) await recordInStep(link.id, settled);
 }
 
 export type ToggleDashboardArgs = {
@@ -794,21 +797,42 @@ async function tickFromDashboard(
   if (!link) return completeTodoistTask(api, task);
 
   const tick = await passOnTick(link, task, "dashboard");
+  if (tick === "finished") {
+    // Done for good. The caller takes it from here, like any other task.
+    await clearPending(link.id);
+    return false;
+  }
   if (tick === "moved-on") {
     try {
-      await mirrorNotionFromTodoist(task.id);
-      await refreshTaskLinkHash(link.id);
+      await onPair(link, "todoist", async () => {
+        await movePageOn(link);
+        return settleFields(link, "todoist");
+      });
     } catch {
       // The tick went through, so trouble in Notion is no reason to report a
-      // failure. The mirror has logged it, and `catchUpPagesLeftOnDone` retries.
+      // failure. It has been logged, and `catchUpPagesLeftOnDone` retries.
     }
   }
-  return tick !== "finished";
+  return true;
+}
+
+/**
+ * Bring a linked pair in step after the dashboard has edited it, and take along
+ * whatever else has changed on either side.
+ *
+ * The edit itself went through, so trouble here is no reason to report a failure.
+ * It has been logged, and until the pair is recorded as in step, every pass tries
+ * again.
+ */
+export async function settleAfterDashboardEdit(linkId: string) {
+  // Todoist leads, because the page of a repeating task may still say Done from its
+  // last occurrence. With Notion in the lead that could pass for a new tick.
+  await bringInStep(await findLink(eq(schema.taskLinks.id, linkId)), "todoist").catch(() => {});
 }
 
 /**
  * End-to-end toggle from the dashboard: mutate external APIs, refresh cache rows,
- * align labels for linked pairs, clear pending_origin via refreshTaskLinkHash.
+ * and bring the rest of a linked pair in step (`settleAfterDashboardEdit`).
  *
  * `rolledForward` is true when ticking a repeating task moved it to its next
  * date. It is still open then, so there is nothing to show as done.
@@ -832,7 +856,7 @@ export async function applyDashboardToggle(
   const notionAlready = !notionPageId || page?.status === notionTarget;
   let todoistAlready = !todoistTaskId || task?.checked === args.done;
   if (notionAlready && todoistAlready) {
-    if (link) await refreshTaskLinkHash(link.id);
+    if (link) await settleAfterDashboardEdit(link.id);
     await logAudit({ source: "dashboard", op: "toggle_task_noop", payload: args });
     return { rolledForward: false };
   }
@@ -851,13 +875,6 @@ export async function applyDashboardToggle(
       todoistAlready = true;
     }
 
-    if (link) {
-      await db
-        .update(schema.taskLinks)
-        .set({ pendingOrigin: "dashboard" })
-        .where(eq(schema.taskLinks.id, link.id));
-    }
-
     if (notionPageId) {
       await updateNotionTodoStatus(notionPageId, notionTarget);
       await db
@@ -868,26 +885,20 @@ export async function applyDashboardToggle(
 
     if (todoistTaskId && !todoistAlready) {
       if (args.done) {
-        await completeTodoistTask(api, task ?? { id: todoistTaskId, dueIsRecurring: false });
+        await completeTodoistTask(
+          api,
+          task ?? { id: todoistTaskId, dueIsRecurring: false, dueDate: null },
+        );
       } else {
         await reopenTodoistTask(api, todoistTaskId);
       }
     }
 
-    const pair = link && (await loadPair(link));
-    if (pair && !pair.task.checked) {
-      await writeTodoistFields(api, pair.task, {
-        ...pairFieldsFromTodoist(pair.task),
-        status: pair.page.status,
-      });
-    }
-
-    if (link) await refreshTaskLinkHash(link.id);
+    if (link) await settleAfterDashboardEdit(link.id);
 
     await logAudit({ source: "dashboard", op: "toggle_task", payload: args });
     return { rolledForward: false };
   } catch (e) {
-    if (link) await clearPending(link.id);
     await logAudit({
       source: "dashboard",
       op: "toggle_task_error_retryable",

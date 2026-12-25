@@ -56,7 +56,7 @@ function task(id: string, over: Partial<RefileTask> = {}): RefileTask {
 }
 
 function link(notionPageId: string, todoistTaskId: string): RefileLink {
-  return { id: `link-${notionPageId}`, notionPageId, todoistTaskId };
+  return { notionPageId, todoistTaskId };
 }
 
 function todoistProject(
@@ -118,7 +118,6 @@ describe("planRefileMoves", () => {
     expect(result.moves[0]).toMatchObject({
       todoistTaskId: "task",
       notionPageId: "todo",
-      linkId: "link-todo",
       notionProjectTitle: "OCI",
       toProjectId: OCI_PROJECT_ID,
       toProjectName: "OCI",

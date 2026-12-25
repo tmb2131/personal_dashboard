@@ -22,7 +22,7 @@ import {
   writesTo,
 } from "@/test/sync-harness";
 import { describe, expect, it } from "vitest";
-import { updateProjectSubtaskAction } from "@/app/actions";
+import { updateTaskAction } from "@/app/actions";
 import { db, schema } from "@/lib/db";
 import { reconcileAllLinks } from "@/lib/sync/reconcile";
 import type { PageSeed } from "@/test/fake-notion";
@@ -150,7 +150,7 @@ describe("when filling in fails partway", () => {
 
   it("still does so after an edit on the dashboard in between", async () => {
     await linkedButNotFilledIn();
-    await updateProjectSubtaskAction({ notionPageId: PAINT, title: "Buy white paint" });
+    await updateTaskAction({ notionPageId: PAINT, title: "Buy white paint" });
     await notionWebhook(PAINT, { allowErrors: true });
 
     expect(todoist.task("paint")).toMatchObject({

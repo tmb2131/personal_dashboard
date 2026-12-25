@@ -12,7 +12,7 @@ import { db, schema } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
 import { mapBoundedConcurrent } from "@/lib/sync/concurrency";
 import { pairExactTitleMatches } from "@/lib/sync/link-adoption-utils";
-import { UNMERGED_LINK_HASH } from "@/lib/sync/link-sync-rules";
+import { UNMERGED_LINK_HASH } from "@/lib/sync/link-record";
 import { mirrorTodoistFromNotion } from "@/lib/sync/orchestrator";
 import { collectRecurringProjectIds } from "@/lib/sync/todoist-projects";
 

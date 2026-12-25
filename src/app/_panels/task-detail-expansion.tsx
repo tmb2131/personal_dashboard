@@ -4,12 +4,7 @@ import { useState, useTransition, type KeyboardEvent } from "react";
 import { useRouter } from "next/navigation";
 import type { Subtask } from "@/lib/dashboard-data";
 import { cn, formatRelativeDay, formatTimeWithSuffix } from "@/lib/utils";
-import {
-  setTodoistTaskContentAction,
-  setTodoistTaskDescriptionAction,
-  setTodoistTaskDueAction,
-  updateProjectSubtaskAction,
-} from "../actions";
+import { setTodoistTaskDueAction, updateTaskAction } from "../actions";
 
 type CrossPostResult = { ok: true } | { ok: false; error: string };
 
@@ -48,13 +43,11 @@ export function TaskDetailExpansion({
   const [descriptionDraft, setDescriptionDraft] = useState(initialDescription);
   const [dueDateDraft, setDueDateDraft] = useState(initialDueDate);
   const [dueTimeDraft, setDueTimeDraft] = useState(initialDueTime);
-  const canEditDue = Boolean(t.todoistTaskId || t.notionPageId);
-  const canEditTodoist = Boolean(t.todoistTaskId);
-  const canEditTitle = Boolean(t.notionPageId || t.todoistTaskId);
+  const canEdit = Boolean(t.notionPageId || t.todoistTaskId);
   const titleChanged = titleDraft.trim() !== initialTitle.trim();
   const titleValid = titleDraft.trim().length > 0;
-  const descriptionChanged = canEditTodoist && descriptionDraft !== initialDescription;
-  const dueChanged = canEditDue && (dueDateDraft !== initialDueDate || dueTimeDraft !== initialDueTime);
+  const descriptionChanged = descriptionDraft !== initialDescription;
+  const dueChanged = dueDateDraft !== initialDueDate || dueTimeDraft !== initialDueTime;
   const hasChanges = titleChanged || descriptionChanged || dueChanged;
   const canSave = hasChanges && (!titleChanged || titleValid);
 
@@ -70,43 +63,25 @@ export function TaskDetailExpansion({
     if (!canSave) return;
     setError(null);
     startTransition(async () => {
-      const nextTitle = titleDraft.trim();
-      const nextDescription = descriptionDraft;
-      const nextDueDate = dueDateDraft || null;
-      const nextDueTime = dueDateDraft ? (dueTimeDraft || null) : null;
+      const task = { notionPageId: t.notionPageId, todoistTaskId: t.todoistTaskId };
 
+      // The due date goes separately: only that action takes a time.
       const steps: Array<() => Promise<CrossPostResult>> = [];
-      // One call for title and description, in Notion and the linked Todoist
-      // task. The due date goes separately: only that action takes a time.
-      const savedWithTitle = titleChanged && Boolean(t.notionPageId);
-      if (savedWithTitle) {
+      if (titleChanged || descriptionChanged) {
         steps.push(() =>
-          updateProjectSubtaskAction({
-            notionPageId: t.notionPageId!,
-            title: nextTitle,
-            ...(descriptionChanged ? { description: nextDescription } : {}),
+          updateTaskAction({
+            ...task,
+            ...(titleChanged ? { title: titleDraft.trim() } : {}),
+            ...(descriptionChanged ? { description: descriptionDraft } : {}),
           }),
-        );
-      } else if (titleChanged && t.todoistTaskId) {
-        steps.push(() =>
-          setTodoistTaskContentAction({ todoistTaskId: t.todoistTaskId!, content: nextTitle }),
         );
       }
       if (dueChanged) {
         steps.push(() =>
           setTodoistTaskDueAction({
-            todoistTaskId: t.todoistTaskId,
-            notionPageId: t.notionPageId,
-            dueDate: nextDueDate,
-            dueTime: nextDueTime,
-          }),
-        );
-      }
-      if (descriptionChanged && t.todoistTaskId && !savedWithTitle) {
-        steps.push(() =>
-          setTodoistTaskDescriptionAction({
-            todoistTaskId: t.todoistTaskId!,
-            description: nextDescription,
+            ...task,
+            dueDate: dueDateDraft || null,
+            dueTime: (dueDateDraft && dueTimeDraft) || null,
           }),
         );
       }
@@ -145,7 +120,7 @@ export function TaskDetailExpansion({
 
   return (
     <div className="mt-2 ml-[30px] space-y-2 rounded border border-border bg-bg-elevated/60 p-2">
-      {canEditTitle && (
+      {canEdit && (
         <div className="space-y-1">
           <div className="text-[11px] text-fg-subtle">Title</div>
           <input
@@ -162,7 +137,7 @@ export function TaskDetailExpansion({
       )}
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-subtle">
         <span>Due: {formatTaskDue(t)}</span>
-        {canEditDue && (
+        {canEdit && (
           <>
             <button
               type="button"
@@ -202,7 +177,7 @@ export function TaskDetailExpansion({
           </>
         )}
       </div>
-      {canEditDue && (
+      {canEdit && (
         <div className="flex flex-wrap items-center gap-1.5">
           <input
             type="date"
@@ -224,7 +199,7 @@ export function TaskDetailExpansion({
       )}
 
       <div className="text-[11px] text-fg-subtle">Description</div>
-      {canEditTodoist ? (
+      {canEdit ? (
         <textarea
           value={descriptionDraft}
           onChange={(e) => setDescriptionDraft(e.target.value)}
@@ -236,7 +211,7 @@ export function TaskDetailExpansion({
       ) : (
         <div className="text-[12px] text-fg-subtle">{t.description?.trim() || "No description."}</div>
       )}
-      {(canEditTitle || canEditDue || canEditTodoist) && (
+      {canEdit && (
         <div className="flex items-center gap-2 pt-1 text-[11px]">
           <button
             type="button"

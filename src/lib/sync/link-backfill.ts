@@ -1,6 +1,6 @@
 import { db, notionPageColumns, schema } from "@/lib/db";
 import { eq } from "drizzle-orm";
-import { UNMERGED_LINK_HASH } from "./link-sync-rules";
+import { UNMERGED_LINK_HASH } from "./link-record";
 import { normalizeTitleForMatch as normalize } from "./mappings";
 
 // Returns proposed title-match links between Notion pages and Todoist tasks

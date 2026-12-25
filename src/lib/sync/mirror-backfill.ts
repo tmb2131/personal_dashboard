@@ -18,21 +18,7 @@ import { mapBoundedConcurrent } from "@/lib/sync/concurrency";
 import { pushNotionPageToTodoist } from "@/lib/sync/cross-post";
 import { normalizeTitleForMatch } from "@/lib/sync/mappings";
 import { selectMirrorCandidates } from "@/lib/sync/mirror-backfill-utils";
-import { getInboxProjectId, getTodoistProjectIdByName } from "@/lib/sync/todoist";
-
-/**
- * Where mirrored Notion tasks live in Todoist. Every mirror made so far sits in a
- * project called "Notion" — see
- * `scripts/push-notion-subtasks-to-notion-todoist-project.ts`, the manual version
- * of this pass — and that is worth keeping: the dashboard reads the Todoist inbox
- * as the "Personal" list, where a project's sub-tasks do not belong.
- *
- * The inbox is the fallback rather than the default, so a renamed or deleted
- * project degrades instead of throwing. Resolving a destination by name with no
- * fallback is what broke every Todoist write path when the "Personal" project was
- * deleted.
- */
-export const MIRROR_PROJECT_NAME = "Notion";
+import { getMirrorProject } from "@/lib/sync/todoist";
 
 /**
  * Most tasks one run will create. The first run after this shipped has a whole
@@ -217,7 +203,7 @@ export async function createMissingTodoistMirrors(options?: {
   // whole project list per task just to find its destination.
   let destination: { id: string; name: string };
   try {
-    destination = await resolveMirrorProjectId();
+    destination = await getMirrorProject();
   } catch (e) {
     summary.error = (e as Error).message;
     await logAudit({
@@ -266,16 +252,4 @@ export async function createMissingTodoistMirrors(options?: {
   });
 
   return summary;
-}
-
-/** The "Notion" project when it exists, the inbox when it doesn't. */
-async function resolveMirrorProjectId(): Promise<{ id: string; name: string }> {
-  try {
-    return {
-      id: await getTodoistProjectIdByName(MIRROR_PROJECT_NAME),
-      name: MIRROR_PROJECT_NAME,
-    };
-  } catch {
-    return { id: await getInboxProjectId(), name: "Inbox" };
-  }
 }

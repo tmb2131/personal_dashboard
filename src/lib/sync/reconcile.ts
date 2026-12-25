@@ -1,19 +1,18 @@
 /**
- * Reconcile: bring Notion and Todoist to the same state, in four passes.
+ * Reconcile: bring Notion and Todoist to the same state, in five passes.
  *
  * Historically this file was only the drift scan — walk every `task_links` row,
- * recompute the pair's hash, mirror whichever side moved. That pass exists
- * because webhook handlers do their work in `Promise.resolve().then(...)`
- * *after* sending 200, which Vercel can terminate when a function instance
- * shuts down; a webhook can be acknowledged but never applied, and the only
- * place to notice is here, on a daily cron or on demand from the button.
+ * compare both sides with what the link recorded when they last agreed, and pass
+ * on whatever changed. That pass exists because a webhook can go missing, or be
+ * acknowledged but never applied (the work happens after the 200, and Vercel can
+ * end the function halfway). The only place to notice is here, on a daily cron or
+ * on demand from the button.
  *
  * A link scan structurally cannot see a task that has no link — which is every
  * task typed into one app and never carried to the other. Nor can it see where
- * a pair *lives*: the hash carries one project id, never both, so a page and
- * its task filed under different projects look identical to it. Four more
- * passes cover all of that, and together they are what makes the button's
- * promise true:
+ * a pair *lives*: the record says nothing about projects, so a page and its task
+ * filed under different ones look in step to it. Four more passes cover all of
+ * that, and together they are what makes the button's promise true:
  *
  *   1. `adoptExactTitleMatches` — link the rows that were plainly already
  *      pairs, so the create passes below don't make a second copy of them.
@@ -42,8 +41,13 @@ import {
   type NotionBackfillSummary,
 } from "@/lib/sync/notion-backfill";
 import { syncNotion } from "@/lib/sync/notion";
+import { isInStep, isWholePairHash } from "@/lib/sync/link-record";
 import { isRemovedInNotion } from "@/lib/sync/link-sync-rules";
-import { hashForPair, mirrorNotionFromTodoist, mirrorTodoistFromNotion } from "@/lib/sync/orchestrator";
+import {
+  mirrorNotionFromTodoist,
+  mirrorTodoistFromNotion,
+  recordInStep,
+} from "@/lib/sync/orchestrator";
 import { refileInboxTasks, type ProjectRefileSummary } from "@/lib/sync/project-refile";
 import { syncTodoist } from "@/lib/sync/todoist";
 import { reconcileTodoistSyncResult } from "@/lib/sync/todoist-reconcile";
@@ -68,7 +72,7 @@ export type ReconcileSummary = {
   staleCleared: number;
   missingRows: number;
   errors: { linkId: string; error: string }[];
-  /** Pull of both sources that the four passes then compare. */
+  /** Pull of both sources that the five passes then compare. */
   refresh: RefreshSummary;
   /** Unlinked rows on both sides that were plainly the same task. */
   adopted: LinkAdoptionSummary;
@@ -99,8 +103,7 @@ export async function reconcileAllLinks(): Promise<ReconcileSummary> {
     backfill: await createMissingTodoistMirrors(),
     notionBackfill: await createMissingNotionMirrors(),
     // Last, and the order is the point: it reads `task_links`, so it should see
-    // the links adoption and both create passes have just written, and it
-    // rewrites hashes, which is only safe once the drift scan has settled them.
+    // the links adoption and both create passes have just written.
     refiled: await refileInboxTasks(),
   };
 
@@ -126,8 +129,8 @@ export async function reconcileAllLinks(): Promise<ReconcileSummary> {
  * way `/api/sync/run` does, and it is not optional here. `syncTodoist` reports
  * a change exactly once — the upsert's `RETURNING` is what names the changed
  * rows, so the next pull sees nothing to report. Dropping the result would
- * leave those changes to the drift scan, which has to guess from timestamps
- * which side moved.
+ * leave those changes to the drift scan, which goes by timestamps where both
+ * sides changed the same thing.
  */
 async function refreshBothSources(): Promise<RefreshSummary> {
   const [notion, todoist] = await Promise.allSettled([syncNotion(), syncTodoist()]);
@@ -212,7 +215,7 @@ async function scanTaskLinks(): Promise<DriftSummary> {
         return;
       }
 
-      // Stale pending marker: an in-flight write that never cleaned up. Clear it and proceed.
+      // A mark that was never cleared: the function ended halfway. Clear it and proceed.
       //
       // Not when it says "todoist". Then a tick on a repeating task has reached
       // Todoist but its page hasn't moved on yet, and without the marker the page's
@@ -238,7 +241,7 @@ async function scanTaskLinks(): Promise<DriftSummary> {
           },
         });
       } else if (link.pendingOrigin != null) {
-        // A fresh in-flight write — leave it alone; the originating call will refresh the hash.
+        // A tick in hand, or a page that is being moved to another project just now.
         return;
       }
 
@@ -255,14 +258,15 @@ async function scanTaskLinks(): Promise<DriftSummary> {
         return;
       }
 
-      if (hashForPair(p, t) === link.lastSyncHash) {
+      if (isInStep(link.lastSyncHash, p, t)) {
+        if (isWholePairHash(link.lastSyncHash)) await recordInStep(link.id, { page: p, task: t });
         summary.inSync++;
         return;
       }
 
-      // Tie-break by the more recently touched side. Both `updatedAt` columns are bumped
-      // by every upsert / API write, so newer side ≈ authoritative. A mirror that finds
-      // nothing to write only refreshes the hash, which is not a repair worth reporting.
+      // The link says which side changed what. Where both changed the same thing, the
+      // side that was touched last wins. A run that finds nothing to write only updates
+      // the link, which is not a repair worth reporting.
       const pageMs = page.updatedAt.getTime();
       const taskMs = task.updatedAt.getTime();
       if (pageMs >= taskMs) {

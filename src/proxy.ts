@@ -7,7 +7,10 @@ export default auth((req) => {
     req.nextUrl.pathname.startsWith("/api/webhooks");
 
   if (isPublic) return;
-  if (req.auth) return;
+  // Ask for the user, not just the session. When Auth.js is misconfigured (no
+  // AUTH_SECRET) it has put an error object here instead of null, and a plain
+  // truthiness check let every visitor in.
+  if (req.auth?.user) return;
 
   // Scheduled sync callers (Vercel cron, GitHub Actions) authenticate with a
   // bearer secret instead of a session - the sync routes re-check it

@@ -1,15 +1,22 @@
+import { redirect } from "next/navigation";
 import { AutoTodoistSync } from "./_panels/auto-todoist-sync";
 import { DashboardClient } from "./_panels/dashboard-client";
 import { HeroHeader } from "./_panels/hero-header";
 import { ManualSyncButton } from "./_panels/manual-sync-button";
 import { SyncStatusProvider } from "./_panels/sync-status-context";
 import { TodayRecurringTasksProvider } from "./_panels/today-recurring-tasks-context";
+import { auth } from "@/lib/auth";
 import { loadDashboardSafe } from "@/lib/dashboard-data";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export default async function DashboardPage() {
+  // `src/proxy.ts` already turns signed-out visitors away. The page checks again
+  // so that one missed or bypassed gate doesn't hand over everything below.
+  const session = await auth();
+  if (!session?.user) redirect("/sign-in");
+
   const { data, error } = await loadDashboardSafe();
 
   if (error) {

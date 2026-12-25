@@ -6,7 +6,7 @@ import { logAudit } from "@/lib/sync/audit";
 import {
   ensureGcalWatchesHealthy,
   getCalendarClientFromRefresh,
-  syncGcalIncrementalForCalendar,
+  syncCalendar,
 } from "@/lib/sync/gcal";
 
 export const dynamic = "force-dynamic";
@@ -68,10 +68,10 @@ async function runGcalWebhookWork({ calendarId }: { calendarId: string }) {
   }
 
   try {
-    const r = await syncGcalIncrementalForCalendar(cal, calendarId);
+    const r = await syncCalendar(cal, calendarId);
     await logAudit({
       source: "webhook-gcal",
-      op: "incremental",
+      op: "synced",
       payload: { calendarId, ...r },
     });
     try {

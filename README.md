@@ -16,7 +16,7 @@ The plan and architecture decisions live in [`/Users/tombrosens/.claude/plans/i-
 
 - Project scaffold, Drizzle schema, Auth.js with Google + email allowlist.
 - Notion sync (To-Dos + Categories) → Postgres (full + incremental page upserts for webhooks).
-- Google Calendar sync (Tom + Sriya, 14-day rolling window) → Postgres; optional **incremental sync** via stored `syncToken`, **push watches** + `/api/webhooks/gcal`, and **self-healing watch renewal** from webhook/manual sync traffic (no cron required).
+- Google Calendar sync (Tom + Sriya, today and the next 14 days) → Postgres; **push watches** + `/api/webhooks/gcal`, and **self-healing watch renewal** from webhook/manual sync traffic (no cron required).
 - Todoist sync (tasks + projects) → Postgres (full + targeted task upserts for webhooks).
 - Linking model: `task_links` and `category_project_links` tables, plus a heuristic title-match backfill.
 - **Reconcile** (daily cron, or the dashboard button) is the "make both apps agree" button. It refreshes the Notion and Todoist caches, then runs five passes:
@@ -98,6 +98,17 @@ vercel --prod
 - **Notion:** [my-integrations → your integration → Webhooks](https://www.notion.so/my-integrations) → add subscription pointing at `https://<your-domain>/api/webhooks/notion`. Notion will POST a `verification_token` on first ping; the route echoes it. Copy the secret it shows into `NOTION_WEBHOOK_SECRET`.
 - **Todoist:** [Todoist App Console](https://developer.todoist.com/appconsole.html) → your app → Webhooks → URL `https://<your-domain>/api/webhooks/todoist`, events `item:*` and `project:*`. Copy the secret into `TODOIST_WEBHOOK_SECRET`.
 - **Google Calendar push:** watches call `https://<your-domain>/api/webhooks/gcal`. Channel renewal is automatic/self-healing during webhook and manual sync activity. Requires `GOOGLE_REFRESH_TOKEN` (and `APP_URL` / `VERCEL_URL` for the watch address).
+
+### Getting a `GOOGLE_REFRESH_TOKEN`
+
+Also the fix when the dashboard says that Google access was revoked:
+
+1. Add `https://developers.google.com/oauthplayground` as an authorized redirect URI to the OAuth client.
+2. In the [OAuth playground](https://developers.google.com/oauthplayground), open the settings (the cog), tick **Use your own OAuth credentials** and enter `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+3. Authorize `https://www.googleapis.com/auth/calendar.readonly` with the account that can see both calendars, then **Exchange authorization code for tokens**.
+4. Put the refresh token in `.env.local` and in Vercel (`vercel env add GOOGLE_REFRESH_TOKEN production`), and redeploy.
+
+If it stops working after a week, the OAuth consent screen is still in **Testing**, where Google ends every token after seven days. Publish it.
 
 Without webhooks, use **Run sync now** on the dashboard (or a signed-in `POST` to `/api/sync/run`) periodically to refresh the cache.
 
@@ -184,7 +195,7 @@ src/
     sync/
       notion.ts              — pulls To-Dos + Categories
       todoist.ts             — pulls tasks + projects
-      gcal.ts                — Calendar window + incremental + watch helpers + watch health
+      gcal.ts                — pulls the next two weeks of each calendar, renews the push watches
       orchestrator.ts        — link mirroring, merging new pairs, ticks on repeating tasks, dashboard toggle
       link-sync-rules.ts     — the decisions behind it, free of database and API calls
       todoist-recurrence.ts  — moves a repeating task without losing its repeat rule
@@ -197,6 +208,7 @@ src/
       notion-backfill.ts     — creates the Notion side of never-mirrored Todoist tasks
       project-refile.ts      — moves linked Todoist inbox tasks into the project Notion filed them under
       todoist-projects.ts    — shared project-tree reading (which ids are Recurring)
+    calendars.ts             — whose calendar is whose
     dashboard-data.ts        — server-side data composition for the page
     utils.ts                 — cn(), date helpers
   test/                      — in-memory Todoist and Notion for the sync tests

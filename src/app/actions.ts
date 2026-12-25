@@ -12,6 +12,7 @@ import {
 } from "@/lib/date-utils";
 import { db, schema } from "@/lib/db";
 import { extractPriority, extractProject, toTodoistApiPriority } from "@/lib/quick-add";
+import { SIGNED_OUT } from "@/lib/signed-out";
 import {
   formatHHMM,
   formatRelativeDay,
@@ -85,7 +86,7 @@ export async function quickAddAction(
   opts?: { notionProjectPageId?: string | null; notionProjectTitle?: string | null },
 ): Promise<QuickAddResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!process.env.TODOIST_TOKEN) return { ok: false, error: "TODOIST_TOKEN missing" };
 
   const { text: textAfterProject, projectName } = extractProject(raw);
@@ -484,7 +485,7 @@ async function mirrorProjectEdit(notionPageId: string) {
 
 export async function pushNotionTaskToTodoistAction(notionPageId: string): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!notionPageId) return { ok: false, error: "Missing Notion page" };
   if (!process.env.TODOIST_TOKEN) return { ok: false, error: "TODOIST_TOKEN missing" };
   try {
@@ -500,7 +501,7 @@ export async function pushTodoistTaskToNotionAction(args: {
   notionParentPageId: string;
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.todoistTaskId || !args.notionParentPageId) {
     return { ok: false, error: "Missing task or parent" };
   }
@@ -521,7 +522,7 @@ export async function moveTaskToProjectAction(args: {
   targetParentPageId: string;
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.targetParentPageId) return { ok: false, error: "Missing target project" };
 
   if (args.currentParentPageId === args.targetParentPageId) {
@@ -595,7 +596,7 @@ export async function toggleTaskDoneAction(args: {
   done: boolean;
 }) {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" } as const;
+  if (!session) return { ok: false, error: SIGNED_OUT } as const;
 
   if (args.notionPageId && !process.env.NOTION_TOKEN) {
     return { ok: false, error: "NOTION_TOKEN missing" } as const;
@@ -623,7 +624,7 @@ export async function setProjectFocusAction(args: {
   focus: "Yes" | "No";
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.notionPageId) return { ok: false, error: "Missing Notion page" };
   if (args.focus !== "Yes" && args.focus !== "No") {
     return { ok: false, error: "Invalid focus value" };
@@ -660,7 +661,7 @@ export async function setTodoistTaskDueAction(args: {
   dueTime?: string | null;
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
 
   try {
     const due = parseDueInput(args.dueDate, args.dueTime ?? null);
@@ -695,7 +696,7 @@ export async function createProjectSubtaskAction(args: {
   description?: string | null;
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.notionParentPageId) return { ok: false, error: "Missing project page" };
   if (!args.title.trim()) return { ok: false, error: "Task title is required" };
   if (!process.env.NOTION_TOKEN) return { ok: false, error: "NOTION_TOKEN missing" };
@@ -738,7 +739,7 @@ export async function updateTaskAction(args: {
   dueDate?: string | null;
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   const title = args.title?.trim();
   if (title === "") return { ok: false, error: "Task title is required" };
   const description = args.description?.trim();
@@ -775,7 +776,7 @@ export async function createProjectAction(args: {
   focus: "Yes" | "No";
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.title.trim()) return { ok: false, error: "Project title is required" };
   if (args.focus !== "Yes" && args.focus !== "No") {
     return { ok: false, error: "Invalid focus value" };
@@ -807,7 +808,7 @@ export async function createTripAction(args: {
   dateEnd: string | null;
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.title.trim()) return { ok: false, error: "Trip title is required" };
 
   const dateStart = normalizeOptionalYyyyMmDd(args.dateStart);
@@ -854,7 +855,7 @@ export async function setTripDatesAction(args: {
   dateEnd: string | null;
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.notionPageId?.trim()) return { ok: false, error: "Missing Notion page" };
 
   const dateStart = normalizeOptionalYyyyMmDd(args.dateStart);
@@ -903,7 +904,7 @@ export async function setTripDatesAction(args: {
  */
 export async function deleteTripAction(args: { notionPageId: string }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.notionPageId?.trim()) return { ok: false, error: "Missing Notion page" };
   if (!process.env.NOTION_TOKEN) return { ok: false, error: "NOTION_TOKEN missing" };
 
@@ -947,7 +948,7 @@ export async function setProjectStatusAction(args: {
   status: "Not started" | "In progress" | "Done";
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.notionPageId) return { ok: false, error: "Missing Notion page" };
   if (!["Not started", "In progress", "Done"].includes(args.status)) {
     return { ok: false, error: "Invalid status" };
@@ -994,7 +995,7 @@ export async function setProjectTitleAction(args: {
   title: string;
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.notionPageId) return { ok: false, error: "Missing Notion page" };
   const title = args.title.trim();
   if (!title) return { ok: false, error: "Name is required" };
@@ -1037,7 +1038,7 @@ export async function setProjectKeyNextStepAction(args: {
   keyNextStep: string;
 }): Promise<CrossPostResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   if (!args.notionPageId) return { ok: false, error: "Missing Notion page" };
   if (!process.env.NOTION_TOKEN) return { ok: false, error: "NOTION_TOKEN missing" };
 
@@ -1077,7 +1078,7 @@ export type ReconcileResult =
 /** Manual "reconcile sync" trigger from the dashboard. */
 export async function reconcileSyncAction(): Promise<ReconcileResult> {
   const session = await auth();
-  if (!session) return { ok: false, error: "Not signed in" };
+  if (!session) return { ok: false, error: SIGNED_OUT };
   try {
     const summary = await reconcileAllLinks();
     return { ok: true, ...summary };

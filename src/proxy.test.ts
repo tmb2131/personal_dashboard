@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  */
 vi.mock("@/lib/auth", () => ({ auth: (handler: unknown) => handler }));
 
+import { SIGNED_OUT } from "@/lib/signed-out";
 import proxy from "./proxy";
 
 type Gate = (req: unknown) => Response | undefined;
@@ -34,6 +35,12 @@ function expectSignInRedirect(res: Response | undefined, from: string) {
   expect(location.searchParams.get("from")).toBe(from);
 }
 
+function expectRefusal(res: Response | undefined) {
+  expect(res).toBeInstanceOf(Response);
+  expect(res!.status).toBe(401);
+  expect(res!.headers.get("location")).toBeNull();
+}
+
 describe("proxy sign-in gate", () => {
   beforeEach(() => {
     vi.stubEnv("CRON_SECRET", "cron-secret");
@@ -57,7 +64,7 @@ describe("proxy sign-in gate", () => {
   // waved everyone in as soon as AUTH_SECRET went missing.
   it("treats an Auth.js error in place of a session as signed out", () => {
     expectSignInRedirect(visit("/", configurationError), "/");
-    expectSignInRedirect(visit("/api/sync/run", configurationError), "/api/sync/run");
+    expectRefusal(visit("/api/sync/run", configurationError));
   });
 
   it("treats a session without a user as signed out", () => {
@@ -76,10 +83,21 @@ describe("proxy sign-in gate", () => {
   });
 
   it("turns away a scheduler with the wrong secret", () => {
-    expectSignInRedirect(
-      visit("/api/sync/run", null, { authorization: "Bearer nope" }),
-      "/api/sync/run",
-    );
+    expectRefusal(visit("/api/sync/run", null, { authorization: "Bearer nope" }));
+  });
+
+  // `fetch` follows a redirect and gets the sign-in page with a 200, so an open
+  // dashboard took a session that had ended for a sync with nothing new.
+  it("tells code that it is signed out, rather than showing it the sign-in page", () => {
+    expectRefusal(visit("/api/sync/todoist", null));
+    expectRefusal(visit("/api/sync/notion-version", null));
+  });
+
+  it("gives a change from a signed-out page an answer that the page can show", async () => {
+    const refused = visit("/", null, { "next-action": "00abc" });
+    expectRefusal(refused);
+    expect(refused!.headers.get("content-type")).toBe("text/plain");
+    expect(await refused!.text()).toBe(SIGNED_OUT);
   });
 
   it("does not accept a scheduler secret anywhere else", () => {
@@ -89,6 +107,6 @@ describe("proxy sign-in gate", () => {
   it("does not accept an empty bearer when no secret is configured", () => {
     vi.stubEnv("CRON_SECRET", "");
     vi.stubEnv("SYNC_TRIGGER_SECRET", "");
-    expectSignInRedirect(visit("/api/sync/run", null, { authorization: "Bearer " }), "/api/sync/run");
+    expectRefusal(visit("/api/sync/run", null, { authorization: "Bearer " }));
   });
 });

@@ -3,6 +3,7 @@ import { after } from "next/server";
 import crypto from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
+import { secretsMatch } from "@/lib/secrets";
 import { logAudit } from "@/lib/sync/audit";
 import { mirrorNotionFromTodoist, settleDeletedTodoistTask } from "@/lib/sync/orchestrator";
 import {
@@ -34,7 +35,7 @@ export async function POST(req: NextRequest) {
   if (secret) {
     const sig = req.headers.get("x-todoist-hmac-sha256") ?? "";
     const expected = crypto.createHmac("sha256", secret).update(body).digest("base64");
-    if (!safeEqual(sig, expected)) {
+    if (!secretsMatch(sig, expected)) {
       await logAudit({
         source: "webhook-todoist",
         op: "signature_invalid",
@@ -196,11 +197,6 @@ async function runTodoistWebhookWork({
       error: (e as Error).message,
     });
   }
-}
-
-function safeEqual(a: string, b: string) {
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
 
 function todoistIdToString(id: unknown): string | undefined {

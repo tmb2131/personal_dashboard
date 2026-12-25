@@ -3,18 +3,9 @@ import { getToken } from "next-auth/jwt";
 import Credentials from "next-auth/providers/credentials";
 import Google from "next-auth/providers/google";
 import type { NextRequest } from "next/server";
+import { secretsMatch } from "@/lib/secrets";
 
 const ALLOWED_EMAIL = process.env.ALLOWED_EMAIL?.toLowerCase();
-
-/** Compare without leaking where two secrets diverge. */
-function secretsMatch(provided: string, expected: string): boolean {
-  if (provided.length !== expected.length) return false;
-  let difference = 0;
-  for (let i = 0; i < provided.length; i += 1) {
-    difference |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
-  }
-  return difference === 0;
-}
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
   providers: [
@@ -75,6 +66,11 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
 export async function getGoogleAccessToken(
   req: NextRequest,
 ): Promise<string | undefined> {
-  const token = await getToken({ req });
+  // Auth.js names its cookie after the protocol, and `getToken` has to be told
+  // which of the two to read.
+  const secureCookie = req.cookies
+    .getAll()
+    .some(({ name }) => name.startsWith("__Secure-authjs.session-token"));
+  const token = await getToken({ req, secret: process.env.AUTH_SECRET, secureCookie });
   return (token?.accessToken as string | null | undefined) ?? undefined;
 }

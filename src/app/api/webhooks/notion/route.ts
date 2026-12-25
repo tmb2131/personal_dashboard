@@ -3,6 +3,7 @@ import { after } from "next/server";
 import crypto from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
+import { secretsMatch } from "@/lib/secrets";
 import { logAudit } from "@/lib/sync/audit";
 import { adoptExactTitleMatches } from "@/lib/sync/link-adoption";
 import { createMissingTodoistMirrors } from "@/lib/sync/mirror-backfill";
@@ -52,7 +53,7 @@ export async function POST(req: NextRequest) {
   if (secret) {
     const sig = req.headers.get("x-notion-signature") ?? "";
     const expected = "sha256=" + crypto.createHmac("sha256", secret).update(body).digest("hex");
-    if (!safeEqual(sig, expected)) {
+    if (!secretsMatch(sig, expected)) {
       await logAudit({
         source: "webhook-notion",
         op: "signature_invalid",
@@ -98,11 +99,6 @@ export async function POST(req: NextRequest) {
   after(() => runNotionWebhookWork({ pageIds, eventIds, fingerprint }));
 
   return NextResponse.json({ ok: true });
-}
-
-function safeEqual(a: string, b: string) {
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
 
 async function runNotionWebhookWork({

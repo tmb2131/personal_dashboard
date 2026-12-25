@@ -19,6 +19,7 @@ type TodoistTask = {
   priority: number;
   isCompleted?: boolean;
   checked?: boolean;
+  isDeleted?: boolean;
   labels?: string[];
 };
 
@@ -128,7 +129,9 @@ export function mapTodoistTaskToRow(t: TodoistTask, updatedAt: Date) {
     dueString: t.due?.string ?? null,
     dueIsRecurring: Boolean(t.due?.isRecurring),
     priority: t.priority ?? 1,
-    checked: Boolean(t.isCompleted ?? t.checked),
+    // A deleted task counts as finished. It looks the same to the poll, which
+    // only sees that the task has gone from the list.
+    checked: Boolean(t.isCompleted ?? t.checked) || Boolean(t.isDeleted),
     labels: t.labels ?? [],
     raw: t as unknown,
     updatedAt,

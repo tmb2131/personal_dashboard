@@ -10,10 +10,13 @@
 import { and, eq, gt } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
-import { mirrorTodoistFromNotion, mirrorNotionFromTodoist } from "@/lib/sync/orchestrator";
+import {
+  mirrorNotionFromTodoist,
+  mirrorTodoistFromNotion,
+  settleDeletedTodoistTask,
+} from "@/lib/sync/orchestrator";
 import { syncNotionEntitiesByIds } from "@/lib/sync/notion";
 import {
-  deleteTodoistTaskCacheRow,
   markTodoistProjectArchived,
   syncTodoistProjectsByIds,
   syncTodoistTasksByIds,
@@ -149,7 +152,7 @@ export async function replayOrphanWebhookEvents(opts?: { windowHours?: number })
           continue;
         }
         if (eventName === "item:deleted") {
-          await deleteTodoistTaskCacheRow(id);
+          await settleDeletedTodoistTask(id);
           await logAudit({
             source: "webhook-todoist",
             op: "replay_item_deleted",

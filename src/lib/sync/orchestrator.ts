@@ -724,6 +724,43 @@ export async function mirrorNotionFromTodoist(todoistTaskId: string): Promise<bo
   }
 }
 
+/**
+ * A task was deleted in Todoist: its Notion page becomes Done. That is also what
+ * happens when the poll is the first to notice, since a deleted task and a
+ * completed one both simply stop being listed.
+ *
+ * The page keeps everything else, and the link stays, so undoing the deletion in
+ * Todoist reopens the page. Without a page there is nothing to keep.
+ */
+export async function settleDeletedTodoistTask(todoistTaskId: string): Promise<void> {
+  const link = await findLink(eq(schema.taskLinks.todoistTaskId, todoistTaskId));
+  if (!link) {
+    await deleteTodoistTaskCacheRow(todoistTaskId);
+    return;
+  }
+
+  // Notion goes first. Should it fail, the cached task still counts as open, so
+  // the next poll finds it missing and tries again.
+  const page = (await loadPair(link))?.page;
+  if (page && !isRemovedInNotion(page) && page.status !== "Done") {
+    try {
+      await updateNotionTodoStatus(page.id, "Done");
+      await db
+        .update(schema.notionPages)
+        .set({ status: "Done", updatedAt: new Date() })
+        .where(eq(schema.notionPages.id, page.id));
+    } catch (e) {
+      if (!isNotionObjectNotFound(e)) throw e;
+      await markNotionPagesGone([page.id]);
+    }
+  }
+  await db
+    .update(schema.todoistTasks)
+    .set({ checked: true, updatedAt: new Date() })
+    .where(eq(schema.todoistTasks.id, todoistTaskId));
+  await refreshTaskLinkHash(link.id);
+}
+
 export type ToggleDashboardArgs = {
   notionPageId: string | null;
   todoistTaskId: string | null;

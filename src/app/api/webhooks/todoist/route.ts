@@ -4,9 +4,8 @@ import crypto from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
-import { mirrorNotionFromTodoist } from "@/lib/sync/orchestrator";
+import { mirrorNotionFromTodoist, settleDeletedTodoistTask } from "@/lib/sync/orchestrator";
 import {
-  deleteTodoistTaskCacheRow,
   markTodoistProjectArchived,
   syncTodoist,
   syncTodoistProjectsByIds,
@@ -138,7 +137,7 @@ async function runTodoistWebhookWork({
     if (eventName.startsWith("item:")) {
       const id = extractTodoistTaskId(eventData);
       if (eventName === "item:deleted" && id) {
-        await deleteTodoistTaskCacheRow(id);
+        await settleDeletedTodoistTask(id);
         await logAudit({
           source: "webhook-todoist",
           op: "item_deleted",

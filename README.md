@@ -37,6 +37,7 @@ What you change in one app shows up in the other. These cases are less obvious:
 
 - **Repeating tasks.** Ticking one, in either app or on the dashboard, completes one occurrence: the Todoist task and the Notion page both move to the next date and stay open. Notion can't show that a task repeats, so nothing you do there ends the repeat. A new date moves the current occurrence, and a cleared date is ignored. To stop a repeat, change it in Todoist or clear the date on the dashboard.
 - **Times and date ranges.** Todoist has no end dates, so when a task with a range in Notion moves, the end moves along and the range keeps its length. If only Todoist knows the time, the dashboard shows it as long as both sides agree on the day.
+- **Deleted in Todoist.** The Notion page becomes **Done** and keeps everything else. Undoing the deletion in Todoist reopens it. Reopening the page in Notion makes a new Todoist task.
 - **Archived, ignored or deleted in Notion.** The Todoist task is closed, unless it repeats: closing would only move it to its next date, so it is left as it is.
 
 ## Backups (Neon + optional `pg_dump`)

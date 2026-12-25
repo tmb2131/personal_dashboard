@@ -8,20 +8,36 @@ import { usePopover } from "./use-popover";
 
 const names = (sources: SourceStatus[]) => sources.map((s) => s.label).join(", ");
 
+function Row({ label, dot, at }: { label: string; dot: string; at: string }) {
+  return (
+    <div className="flex items-center gap-2">
+      <span className={cn("h-1.5 w-1.5 rounded-full", dot)} />
+      <span className="text-fg">{label}</span>
+      <span className="ml-auto tabular-nums text-fg-subtle">{at}</span>
+    </div>
+  );
+}
+
 /** How the sync is doing, in a few words, with each source behind a click. */
 export function SyncStatusMenu() {
-  const { sources, inFlight, retrySource } = useSyncStatus();
+  const { sources, reconciledAt, inFlight, retrySource } = useSyncStatus();
   const now = useNow();
   const { open, setOpen, ref } = usePopover();
 
   const failed = sources.filter((s) => s.error);
-  const stale = sources.filter((s) => isStale(s.key, s.lastSyncAt, now));
+  const reconcileIsLate = isStale("reconcile", reconciledAt, now);
+  const stale = [
+    ...sources.filter((s) => isStale(s.key, s.lastSyncAt, now)),
+    ...(reconcileIsLate ? [{ label: "Reconcile", lastSyncAt: reconciledAt }] : []),
+  ];
   const summary =
     failed.length > 0
       ? `${failed.length === sources.length ? "Sync" : names(failed)} failed`
       : stale.length > 0
         ? `${stale[0].label} ${formatAgo(stale[0].lastSyncAt, now)}`
         : formatAgo(newest(sources.map((s) => s.lastSyncAt)), now);
+  // All that fits next to the date on a phone. The menu says which one it is.
+  const short = failed.length > 0 ? "Sync failed" : stale.length > 0 ? "Sync late" : summary;
   const dot = failed.length > 0 ? "bg-danger" : stale.length > 0 ? "bg-warning" : "bg-done";
 
   return (
@@ -43,7 +59,8 @@ export function SyncStatusMenu() {
         <span
           className={cn("h-1.5 w-1.5 rounded-full", dot, inFlight && "motion-safe:animate-pulse")}
         />
-        {summary}
+        <span className="sm:hidden">{short}</span>
+        <span className="hidden sm:inline">{summary}</span>
       </button>
       {open && (
         <ul
@@ -52,22 +69,17 @@ export function SyncStatusMenu() {
         >
           {sources.map((source) => (
             <li key={source.key}>
-              <div className="flex items-center gap-2">
-                <span
-                  className={cn(
-                    "h-1.5 w-1.5 rounded-full",
-                    source.error
-                      ? "bg-danger"
-                      : isStale(source.key, source.lastSyncAt, now)
-                        ? "bg-warning"
-                        : "bg-done",
-                  )}
-                />
-                <span className="text-fg">{source.label}</span>
-                <span className="ml-auto tabular-nums text-fg-subtle">
-                  {formatAgo(source.lastSyncAt, now)}
-                </span>
-              </div>
+              <Row
+                label={source.label}
+                dot={
+                  source.error
+                    ? "bg-danger"
+                    : isStale(source.key, source.lastSyncAt, now)
+                      ? "bg-warning"
+                      : "bg-done"
+                }
+                at={formatAgo(source.lastSyncAt, now)}
+              />
               {source.error && (
                 <div className="mt-0.5 pl-3.5 break-words text-danger">
                   {source.error}{" "}
@@ -83,6 +95,18 @@ export function SyncStatusMenu() {
               )}
             </li>
           ))}
+          <li className="border-t border-border pt-1">
+            <Row
+              label="Reconcile"
+              dot={reconcileIsLate ? "bg-warning" : "bg-done"}
+              at={formatAgo(reconciledAt, now)}
+            />
+            {reconcileIsLate && (
+              <p className="mt-0.5 pl-3.5 text-fg-muted">
+                It should run every night. The README says what to check.
+              </p>
+            )}
+          </li>
         </ul>
       )}
     </div>

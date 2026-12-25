@@ -47,7 +47,7 @@ export function DashboardClient({
   return (
     <SavedStateContext value={savedState}>
       <DashboardClockProvider initialNow={data.now} timeZone={data.timeZone}>
-        <SyncStatusProvider sources={data.meta.sources}>
+        <SyncStatusProvider sources={data.meta.sources} reconciledAt={data.meta.reconciledAt}>
           <DashboardMetaProvider meta={data.meta}>
             <ProjectPicklistProvider value={data.notionProjectPicklist}>
               <TodayRecurringTasksProvider>

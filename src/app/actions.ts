@@ -43,7 +43,7 @@ import {
   updateNotionTodoStatus,
   trashNotionPage,
 } from "@/lib/sync/notion";
-import { reconcileAllLinks, type ReconcileSummary } from "@/lib/sync/reconcile";
+import { runReconcile, type ReconcileSummary } from "@/lib/sync/reconcile";
 import {
   addTodoistTask,
   deleteTodoistTask,
@@ -1046,15 +1046,16 @@ export async function setProjectKeyNextStepAction(args: {
 
 export type ReconcileResult =
   | ({ ok: true } & ReconcileSummary)
-  | { ok: false; error: string };
+  /** Without an error, because another run is at it. */
+  | { ok: false; error: string | null };
 
 /** Manual "reconcile sync" trigger from the dashboard. */
 export async function reconcileSyncAction(): Promise<ReconcileResult> {
   const session = await auth();
   if (!session) return { ok: false, error: SIGNED_OUT };
   try {
-    const summary = await reconcileAllLinks();
-    return { ok: true, ...summary };
+    const summary = await runReconcile();
+    return summary ? { ok: true, ...summary } : { ok: false, error: null };
   } catch (e) {
     return { ok: false, error: (e as Error).message };
   }

@@ -206,10 +206,15 @@ const CATEGORY_CONTENT = { title: categories.title, archived: categories.archive
  *
  * `readAt` is when the pages were asked for. A row stored after that came from a
  * webhook that overtook this read, and what it holds is newer.
+ *
+ * Resolves with the ids of the pages that are new, or say something else now.
  */
-async function upsertPages(rows: ReturnType<typeof mapTodoPageRow>[], readAt: Date) {
-  if (!rows.length) return;
-  await db
+async function upsertPages(
+  rows: ReturnType<typeof mapTodoPageRow>[],
+  readAt: Date,
+): Promise<string[]> {
+  if (!rows.length) return [];
+  const stored = await db
     .insert(pages)
     .values(rows)
     .onConflictDoUpdate({
@@ -219,7 +224,11 @@ async function upsertPages(rows: ReturnType<typeof mapTodoPageRow>[], readAt: Da
         updatedAt: sql`CASE WHEN ${incomingDiffers(PAGE_CONTENT)} THEN ${incoming(pages.updatedAt)} ELSE ${pages.updatedAt} END`,
       },
       setWhere: lte(pages.lastSyncedAt, readAt),
-    });
+    })
+    .returning({ id: pages.id, updatedAt: pages.updatedAt });
+
+  const offered = new Map(rows.map((row) => [row.id, row.updatedAt.getTime()]));
+  return stored.filter((row) => row.updatedAt.getTime() === offered.get(row.id)).map((row) => row.id);
 }
 
 /** The same for categories. */
@@ -338,7 +347,7 @@ async function archiveVanishedPages(
   cached: VanishCandidate[],
   seenIds: Set<string>,
   syncStartedAt: Date,
-): Promise<number> {
+): Promise<string[]> {
   const candidates = selectVanishedPageIds({
     cached,
     seenIds,
@@ -360,10 +369,22 @@ async function archiveVanishedPages(
     await markNotionPagesGone(gone);
     await logAudit({ source: "notion-sync", op: "pages_gone", payload: { pageIds: gone } });
   }
-  return gone.length;
+  return gone;
 }
 
-export async function syncNotion() {
+export type SyncNotionResult = {
+  categories: number;
+  todos: number;
+  /** How many pages turned out to have been deleted. */
+  gone: number;
+  /**
+   * The pages that are new, say something else than before, or are gone. Each change
+   * is named once: the next pull finds nothing new about it.
+   */
+  changedPageIds: string[];
+};
+
+export async function syncNotion(): Promise<SyncNotionResult> {
   const syncStartedAt = new Date();
   const [todoPages, categoryPages] = await Promise.all([
     queryAll(TODOS_DS),
@@ -375,7 +396,7 @@ export async function syncNotion() {
     categoryPages.map((c) => mapCategoryRow({ ...c, raw: c }, now)),
     syncStartedAt,
   );
-  await upsertPages(
+  const changedPageIds = await upsertPages(
     todoPages.map((p) => mapTodoPageRow({ ...p, raw: p }, now)),
     syncStartedAt,
   );
@@ -384,7 +405,7 @@ export async function syncNotion() {
   // Housekeeping on top of a sync that already succeeded, so a failure here is
   // logged rather than failing the sync. An empty answer is more likely a fault
   // than an empty database, so it is no reason to go looking.
-  let gone = 0;
+  let gone: string[] = [];
   try {
     const [cachedPages, cachedCategories] = await Promise.all([
       todoPages.length
@@ -422,7 +443,12 @@ export async function syncNotion() {
       set: { lastFullSyncAt: now },
     });
 
-  return { categories: categoryPages.length, todos: todoPages.length, gone };
+  return {
+    categories: categoryPages.length,
+    todos: todoPages.length,
+    gone: gone.length,
+    changedPageIds: [...changedPageIds, ...gone],
+  };
 }
 
 /** Read these pages from Notion and store the ones that are tasks or categories. */

@@ -27,7 +27,7 @@
  * mean "everything matched whenever the last webhook landed".
  */
 
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, isNull, lt, or } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
 import { mapBoundedConcurrent } from "@/lib/sync/concurrency";
@@ -84,6 +84,52 @@ export type ReconcileSummary = {
   refiled: ProjectRefileSummary;
 };
 
+/** As long as a run may take (see `maxDuration` in its route). An older one was cut off. */
+const RUN_LIMIT_MS = 5 * 60 * 1000;
+
+/**
+ * Reconcile, unless another run is at it already. Then this one resolves `null`.
+ *
+ * Two at once would each find the same task without a counterpart, and each make it
+ * one. The nightly run and the button can meet that way, and so can the button in
+ * two tabs.
+ *
+ * It also keeps the time of the last complete run, which the dashboard shows. This
+ * is easily broken without anyone noticing: for months the schedule called a route
+ * that refused it.
+ */
+export async function runReconcile(): Promise<ReconcileSummary | null> {
+  const { syncState } = schema;
+  const startedAt = new Date();
+  const [claimed] = await db
+    .insert(syncState)
+    .values({ source: "reconcile", lastIncrementalAt: startedAt })
+    .onConflictDoUpdate({
+      target: syncState.source,
+      set: { lastIncrementalAt: startedAt },
+      setWhere: or(
+        isNull(syncState.lastIncrementalAt),
+        lt(syncState.lastIncrementalAt, new Date(startedAt.getTime() - RUN_LIMIT_MS)),
+      ),
+    })
+    .returning({ source: syncState.source });
+  if (!claimed) return null;
+
+  let complete = false;
+  try {
+    const summary = await reconcileAllLinks();
+    // An app that could not be read has not been compared with the other one.
+    complete = !summary.refresh.notionError && !summary.refresh.todoistError;
+    return summary;
+  } finally {
+    await db
+      .update(syncState)
+      .set({ lastIncrementalAt: null, ...(complete && { lastFullSyncAt: new Date() }) })
+      .where(eq(syncState.source, "reconcile"));
+  }
+}
+
+/** The five passes. Go through `runReconcile` to start them. */
 export async function reconcileAllLinks(): Promise<ReconcileSummary> {
   const refresh = await refreshBothSources();
 

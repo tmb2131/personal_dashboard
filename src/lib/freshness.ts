@@ -7,19 +7,24 @@ const HOUR = 60;
  *
  * Every open tab asks Todoist and Calendar at least every ten minutes. Notion
  * announces its changes by itself, and those arrive within seconds. Its own sync
- * only picks up what got lost, a few times a day, so hours without one are
- * normal; past a day even the daily one has failed.
+ * only picks up what got lost, so hours without one can be normal; past a day the
+ * schedules have stopped. The reconcile runs every night.
  */
-const STALE_AFTER_MINUTES: Record<SourceKey, number> = {
+const STALE_AFTER_MINUTES: Record<SourceKey | "reconcile", number> = {
   todoist: 30,
   gcal: 30,
   notion: 26 * HOUR,
+  reconcile: 26 * HOUR,
 };
 
 const minutesSince = (d: Date, now: Date) =>
   Math.max(0, Math.floor((now.getTime() - d.getTime()) / 60_000));
 
-export function isStale(source: SourceKey, lastSyncAt: Date | null, now: Date): boolean {
+export function isStale(
+  source: keyof typeof STALE_AFTER_MINUTES,
+  lastSyncAt: Date | null,
+  now: Date,
+): boolean {
   return !lastSyncAt || minutesSince(lastSyncAt, now) >= STALE_AFTER_MINUTES[source];
 }
 

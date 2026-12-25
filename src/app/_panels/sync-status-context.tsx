@@ -45,6 +45,7 @@ export type SyncOutcome = {
 type SyncStatusValue = {
   inFlight: boolean;
   sources: SourceStatus[];
+  reconciledAt: DashboardMeta["reconciledAt"];
   beginSync: () => void;
   endSync: (reports?: SourceReports) => void;
   /** Sync everything now. Null when signed out, which has a notice of its own. */
@@ -58,10 +59,12 @@ type FullSyncReply = Partial<Record<SourceKey, { ok?: boolean; error?: string }>
 
 export function SyncStatusProvider({
   sources: loaded,
+  reconciledAt,
   children,
 }: {
   /** When each source was last synced, as far as the server knew when it drew the page. */
   sources: DashboardMeta["sources"];
+  reconciledAt: DashboardMeta["reconciledAt"];
   children: ReactNode;
 }) {
   const router = useRouter();
@@ -149,12 +152,24 @@ export function SyncStatusProvider({
         error: errors[key] ?? null,
         retrying: retrying[key] ?? false,
       })),
+      reconciledAt,
       beginSync,
       endSync,
       syncAll,
       retrySource,
     }),
-    [inFlightCount, loaded, syncedAt, errors, retrying, beginSync, endSync, syncAll, retrySource],
+    [
+      inFlightCount,
+      loaded,
+      syncedAt,
+      errors,
+      retrying,
+      reconciledAt,
+      beginSync,
+      endSync,
+      syncAll,
+      retrySource,
+    ],
   );
 
   return <SyncStatusContext.Provider value={value}>{children}</SyncStatusContext.Provider>;

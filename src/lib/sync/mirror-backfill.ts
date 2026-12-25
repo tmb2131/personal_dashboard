@@ -65,18 +65,19 @@ function emptySummary(): MirrorBackfillSummary {
 const CLAIM_WINDOW = sql`interval '2 minutes'`;
 
 /**
- * Of `pageIds`, the ones this caller may create a Todoist task for.
+ * Of `pageIds`, the ones this caller may create a Todoist task for, each with the id
+ * of its claim.
  *
  * Webhook deliveries for one new page run concurrently, each on its own
- * function instance, and nothing else stops them all reading "no link yet" and
- * each calling `addTask`. The DB is Neon over HTTP, so there are no session
- * locks or transactions to lean on; instead each caller inserts a claim row and
- * then reads back the earliest one for the page. Both steps commit on their own,
- * so whoever reads second sees the first's row, and every caller that sees both
- * agrees on the same earliest `(ts, id)`.
+ * function instance and maybe next to a reconcile, and nothing else stops them
+ * all reading "no link yet" and each calling `addTask`. The DB is Neon over HTTP,
+ * so there are no session locks or transactions to lean on; instead each caller
+ * inserts a claim row and then reads back the earliest one for the page. Both
+ * steps commit on their own, so whoever reads second sees the first's row, and
+ * every caller that sees both agrees on the same earliest `(ts, id)`.
  */
-async function claimPagesForMirroring(pageIds: string[]): Promise<string[]> {
-  const won: string[] = [];
+async function claimPagesForMirroring(pageIds: string[]): Promise<Map<string, string>> {
+  const won = new Map<string, string>();
   for (const notionPageId of pageIds) {
     const { id: claimId } = await logAudit({
       source: "webhook-notion",
@@ -96,15 +97,21 @@ async function claimPagesForMirroring(pageIds: string[]): Promise<string[]> {
       )
       .orderBy(asc(schema.auditLog.ts), asc(schema.auditLog.id))
       .limit(1);
-    if (first?.id === claimId) won.push(notionPageId);
+    if (first?.id === claimId) won.set(notionPageId, claimId);
+    else await releaseClaim(claimId);
   }
   return won;
+}
+
+/** Give up a claim that led to nothing, so that the next try need not wait for it. */
+async function releaseClaim(claimId: string) {
+  await db.delete(schema.auditLog).where(eq(schema.auditLog.id, claimId));
 }
 
 /**
  * `onlyPageIds` narrows the pass to pages a webhook just synced, so a new Notion
  * task reaches Todoist in seconds rather than at the next reconcile. It is the
- * same selection — same eligibility and title-match guard — plus the claim above.
+ * same selection — same eligibility and title-match guard.
  */
 export async function createMissingTodoistMirrors(options?: {
   onlyPageIds?: string[];
@@ -181,12 +188,9 @@ export async function createMissingTodoistMirrors(options?: {
     });
   }
 
-  if (onlyPageIds && selection.create.length) {
-    const claimed = new Set(
-      await claimPagesForMirroring(selection.create.map((p) => p.id)),
-    );
-    selection.create = selection.create.filter((p) => claimed.has(p.id));
-  }
+  const claims = await claimPagesForMirroring(selection.create.map((p) => p.id));
+  // Another run is making the rest.
+  selection.create = selection.create.filter((p) => claims.has(p.id));
 
   if (!selection.create.length) {
     // A scoped run fires on every webhook; only log the ones that found something.
@@ -212,6 +216,7 @@ export async function createMissingTodoistMirrors(options?: {
       payload: { candidates: summary.candidates },
       error: summary.error,
     });
+    for (const claimId of claims.values()) await releaseClaim(claimId);
     return summary;
   }
   await logAudit({
@@ -236,6 +241,7 @@ export async function createMissingTodoistMirrors(options?: {
     } catch (e) {
       const msg = (e as Error).message;
       summary.errors.push({ notionPageId: p.id, title: p.title, error: msg });
+      await releaseClaim(claims.get(p.id)!);
       await logAudit({
         source: "reconcile",
         op: "mirror_backfill_error",

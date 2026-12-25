@@ -20,8 +20,8 @@ export function HeroHeader({ meta }: { meta: DashboardMeta }) {
   const flash = useUpdateFlash({ open, meetings });
 
   return (
-    <header className="flex flex-wrap items-center gap-x-6 gap-y-3 px-5 pt-5 pb-4 sm:px-8 sm:pt-6 sm:pb-5">
-      <h1 className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-1 leading-none font-medium lg:flex-none">
+    <header className="flex flex-wrap items-center gap-x-3 gap-y-3 px-5 pt-5 pb-4 sm:gap-x-6 sm:px-8 sm:pt-6 sm:pb-5">
+      <h1 className="flex flex-1 flex-wrap items-baseline gap-x-2 gap-y-1 leading-none font-medium lg:flex-none">
         <span className="text-[28px] tracking-tight">
           {now.toLocaleDateString("en-GB", { weekday: "long" })},
         </span>{" "}
@@ -55,7 +55,7 @@ export function HeroHeader({ meta }: { meta: DashboardMeta }) {
         </ul>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2 text-[13px]">
+      <div className="ml-auto flex shrink-0 items-center gap-2 text-[13px]">
         <ThemeToggleButton />
         <ManualSyncButton variant="icon" />
         {/* A phone already shows the time, at the top of its screen. */}

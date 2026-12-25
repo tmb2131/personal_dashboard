@@ -131,6 +131,8 @@ export type DashboardMeta = {
   todayMeetingCount: number;
   nextEvent: { summary: string; start: Date } | null;
   sources: Record<SourceKey, SourceHealth>;
+  /** When Notion and Todoist were last compared in full, which should be every night. */
+  reconciledAt: Date | null;
 };
 
 export type DashboardData = {
@@ -305,6 +307,8 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
     todoist: { lastSyncAt: pickSyncFor((s) => s === "todoist") },
     gcal: { lastSyncAt: pickSyncFor((s) => s === "gcal" || s.startsWith("gcal:")) },
   };
+
+  const reconciledAt = syncRows.find((s) => s.source === "reconcile")?.lastFullSyncAt ?? null;
 
   const categoryById = new Map(categories.map((c) => [c.id, c]));
   const todoistProjectById = new Map(todoistProjects.map((p) => [p.id, p]));
@@ -653,6 +657,7 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
       ? { summary: nextMeeting.summary ?? "(untitled)", start: nextMeeting.start }
       : null,
     sources,
+    reconciledAt,
   };
 
   const isEmpty = events.length === 0 && pages.length === 0 && tasks.length === 0;

@@ -19,14 +19,14 @@ The plan and architecture decisions live in [`/Users/tombrosens/.claude/plans/i-
 - Google Calendar sync (Tom + Sriya, today and the next 14 days) → Postgres; **push watches** + `/api/webhooks/gcal`, and **self-healing watch renewal** from webhook/manual sync traffic (no cron required).
 - Todoist sync (tasks + projects) → Postgres (full + targeted task upserts for webhooks).
 - Linking model: `task_links` and `category_project_links` tables, plus a heuristic title-match backfill.
-- **Reconcile** (daily cron, or the dashboard button) is the "make both apps agree" button. It refreshes the Notion and Todoist caches, then runs five passes:
+- **Reconcile** (every night, or the dashboard button) is the "make both apps agree" button. It refreshes the Notion and Todoist caches, then runs five passes:
   1. **Adopt** — an unlinked Notion sub-task and an unlinked Todoist task that share a title *one-for-one* get the `task_links` row they were always missing, and are merged: what one side left blank is filled in from the other, and where both are filled in and disagree the newer one wins. Two rows on either side stay ambiguous and are reported, never guessed at; `link-backfill.ts` is where a human resolves those.
   2. **Drift** — compare every linked pair with what both sides looked like when they last agreed, and pass on whatever changed since.
   3. **Notion → Todoist** — create the Todoist side of Notion sub-tasks that never had one. New tasks land in the Todoist project named **Notion** (the inbox if there is no such project).
   4. **Todoist → Notion** — create the Notion side of Todoist tasks that never had one, filed under the Notion project row whose title matches their Todoist project and under the project row named **Inbox** when nothing matches. Todoist's own inbox is called "Inbox" too, so unfiled work lands in the Notion Inbox by the same rule. Tasks in the Todoist **Recurring** project (and anything nested under it) are habits, not tasks, and are left out entirely.
   5. **File out of the inbox** — a linked task sitting in the Todoist **Inbox** whose Notion page is filed under a project other than **Inbox** moves into the Todoist project whose name matches that Notion project, falling back to the **Notion** project when no name matches. It only ever moves tasks *out* of the inbox: a task you filed yourself stays where you put it. Nothing is remembered between runs, so Notion's filing keeps winning — drag a filed task back into the inbox and the next run files it again. Todoist sub-tasks are left alone (the move endpoint takes a project *or* a parent, so filing one would detach it), and a task with no matching project and no **Notion** project to fall back on is reported rather than moved somewhere arbitrary.
 
-  Passes 3 and 4 are the only automatic *creates* — every other path is link-aware and skips a task with no link yet. Both are capped per run and hold back a task whose title the other side already carries; the toast says how many are left and how many were held back. Pass 5 is capped per run too, and reports what it could not place.
+  Passes 3 and 4 are the only automatic *creates*, apart from the Notion webhook, which does pass 3 for the page it is about. Every other path is link-aware and skips a task with no link yet. Both are capped per run and hold back a task whose title the other side already carries; the toast says how many are left and how many were held back. Pass 5 is capped per run too, and reports what it could not place.
 - **M3 — Orchestrator:** link-aware mirroring (`lib/sync/orchestrator.ts`), `audit_log`, ticks on repeating tasks that move both sides to the next date.
 - **M4 — Writes:** dashboard task checkbox calls Notion + Todoist APIs and updates `task_links` / local cache (`applyDashboardToggle`).
 - **M6:** webhook payload size limits + structured `audit_log`; installable PWA manifest (`src/app/manifest.ts` + `public/icon.svg`); backups documented below.
@@ -110,7 +110,24 @@ Also the fix when the dashboard says that Google access was revoked:
 
 If it stops working after a week, the OAuth consent screen is still in **Testing**, where Google ends every token after seven days. Publish it.
 
-Without webhooks, use **Run sync now** on the dashboard (or a signed-in `POST` to `/api/sync/run`) periodically to refresh the cache.
+Without webhooks, changes arrive with the schedules below, with **Sync now** on the dashboard, and for Todoist and Calendar whenever the dashboard is open.
+
+## Schedules
+
+Webhooks bring a change in within seconds. What they miss is caught by the two schedules in `vercel.json`:
+
+| When | What | Route |
+|---|---|---|
+| Every hour | Pull everything from Notion, Todoist and Calendar, and pass on what changed | `/api/sync/run` |
+| Every night at 5:15, London time | Reconcile. Also renews the calendar's push channels, redoes webhooks that were cut short, and drops `audit_log` rows of over a month old | `/api/sync/reconcile` |
+
+They need `CRON_SECRET` in Vercel (`openssl rand -hex 32`, then redeploy). Vercel sends it along with every call, and the routes refuse a call without it.
+
+Think of the database before you make the first one run more often. Each run keeps it awake for five minutes, and on Neon's free plan it may be awake for about 400 hours a month. Every hour comes to 60 of those.
+
+`.github/workflows/background-sync.yml` calls the same routes from GitHub a few times a day, in case Vercel's schedules stop. It needs `SYNC_TRIGGER_SECRET`, with the same value in Vercel and in the repository's Actions secrets. GitHub emails you when one of its runs fails.
+
+**When the dashboard says the reconcile is late** (the sync status, top right), the nightly run isn't getting through. `vercel schedules executions list reconcile --since 7d` shows what came of the last ones: a 401 means that `CRON_SECRET` is missing, or was added after the last deployment. `vercel schedules invoke reconcile` runs it at once.
 
 After changing the Drizzle schema (e.g. new `sync_state.resource_id` column), run `npx drizzle-kit push` against your database.
 

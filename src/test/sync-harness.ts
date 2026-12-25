@@ -52,9 +52,17 @@ vi.mock("next/server", async (importOriginal) => ({
   },
 }));
 
+const visitor = vi.hoisted(() => ({ signedIn: true }));
+
 vi.mock("@/lib/auth", () => ({
-  auth: async () => ({ user: { email: "me@example.com" } }),
+  auth: async () => (visitor.signedIn ? { user: { email: "me@example.com" } } : null),
+  getGoogleAccessToken: async () => undefined,
 }));
+
+/** For the rest of the test, requests come from somebody without a session. */
+export function signOut() {
+  visitor.signedIn = false;
+}
 
 // ---------- The two APIs ----------
 
@@ -337,6 +345,7 @@ export function installSyncHarness() {
     vi.useFakeTimers({ toFake: ["Date"], now: START });
     todoist.reset();
     notion.reset();
+    visitor.signedIn = true;
     interceptors.length = 0;
     forgetWrites();
     await db.execute(sql.raw(`truncate ${tableNames.map((name) => `"${name}"`).join(", ")}`));

@@ -9,6 +9,7 @@ import { adoptExactTitleMatches } from "@/lib/sync/link-adoption";
 import { createMissingTodoistMirrors } from "@/lib/sync/mirror-backfill";
 import { mirrorTodoistFromNotion } from "@/lib/sync/orchestrator";
 import { syncNotion, syncNotionEntitiesByIds } from "@/lib/sync/notion";
+import { reconcileNotionSyncResult } from "@/lib/sync/notion-reconcile";
 import {
   MAX_WEBHOOK_BODY_BYTES,
   collectNotionEventIdsFromPayload,
@@ -184,7 +185,7 @@ async function runNotionWebhookWork({
       });
     } else {
       // Structural event with no page IDs — fall back to a full sync to pick up the change.
-      await syncNotion();
+      await reconcileNotionSyncResult(await syncNotion(), "webhook-notion");
       await logAudit({
         source: "webhook-notion",
         op: "full_sync_fallback",
@@ -203,7 +204,7 @@ async function runNotionWebhookWork({
     });
     if (limitedPageIds.length === 0) {
       try {
-        await syncNotion();
+        await reconcileNotionSyncResult(await syncNotion(), "webhook-notion");
         await logAudit({
           source: "webhook-notion",
           op: "full_sync_recover",

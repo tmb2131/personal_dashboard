@@ -109,7 +109,12 @@ export function ReconcileButton({ className }: { className?: string }) {
     const result = await reconcileSyncAction();
     setBusy(false);
     if (!result.ok) {
-      showToast({ id: "reconcile", tone: "error", message: `Reconcile failed: ${result.error}` });
+      showToast({
+        id: "reconcile",
+        ...(result.error
+          ? { tone: "error", message: `Reconcile failed: ${result.error}` }
+          : { message: "A reconcile is already running. Give it a minute." }),
+      });
       return;
     }
     showToast({ id: "reconcile", ...summarize(result) });

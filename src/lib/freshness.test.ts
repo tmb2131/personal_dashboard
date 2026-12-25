@@ -18,6 +18,12 @@ describe("isStale", () => {
     expect(isStale("notion", minutesAgo(26 * 60), NOW)).toBe(true);
   });
 
+  it("notices the morning after when a night was missed", () => {
+    // The schedule may start a run up to a quarter of an hour late.
+    expect(isStale("reconcile", minutesAgo(24 * 60 + 15), NOW)).toBe(false);
+    expect(isStale("reconcile", minutesAgo(26 * 60), NOW)).toBe(true);
+  });
+
   it("counts a source that never synced as stale", () => {
     expect(isStale("notion", null, NOW)).toBe(true);
   });

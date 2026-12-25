@@ -167,7 +167,12 @@ export const categoryProjectLinks = pgTable(
 // ---------- Operational ----------
 
 export const syncState = pgTable("sync_state", {
-  source: text("source").primaryKey(), // 'notion' | 'todoist' | `gcal:${calendarId}`
+  /**
+   * 'notion' | 'todoist' | `gcal:${calendarId}`, and 'reconcile' for the daily check.
+   * That one keeps when it last finished in `lastFullSyncAt`, and since when a run is
+   * at work in `lastIncrementalAt`.
+   */
+  source: text("source").primaryKey(),
   cursor: text("cursor"), // sync_token / nextSyncToken / page cursor
   channelId: text("channel_id"), // for gcal push channels
   /** Google channel `resourceId` (required to stop a watch) */

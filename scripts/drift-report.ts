@@ -1,6 +1,6 @@
 // Read-only drift report between Notion To-Dos and Todoist, using neither the
 // Neon cache nor task_links (both unavailable while the Neon quota is blown).
-// Pairs by normalized title, the same heuristic as sync/link-backfill.ts.
+// Pairs by normalized title, the same heuristic as sync/link-adoption.ts.
 //   TZ=UTC npx tsx scripts/drift-report.ts
 import dotenv from "dotenv";
 

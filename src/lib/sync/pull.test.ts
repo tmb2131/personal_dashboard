@@ -16,6 +16,7 @@ import {
   notionWebhook,
   onNextRequest,
   pollTodoist,
+  PROJECT_PAGE,
   repeats,
   seed,
   todoist,
@@ -194,6 +195,38 @@ describe("a change that arrives while a full sync is reading", () => {
 
     expect((await cachedPage(PAINT)).status).toBe("Done");
     expect(todoist.task("paint").checked).toBe(true);
+  });
+
+  it("is not undone when it puts a Notion page back to what is stored", async () => {
+    await seedPaint();
+    notion.edit(PAINT, statusOf("Done"));
+    whileReading(/^POST \/v1\/data_sources\/ds-todos\/query$/, async () => {
+      notion.edit(PAINT, statusOf("Not started"));
+      await notionWebhook(PAINT);
+    });
+    await syncNotion();
+
+    expect((await cachedPage(PAINT)).status).toBe("Not started");
+  });
+});
+
+describe("a task list that has grown for years", () => {
+  it("still syncs, and only names what changed", async () => {
+    await seedPaint();
+    // More than Postgres takes in one statement here.
+    for (let i = 1; i <= 1_800; i++) {
+      notion.addPage({ id: `old-${i}`, title: `Task ${i}`, status: "Done", parent: PROJECT_PAGE });
+    }
+    expect((await syncNotion()).changedPageIds).toHaveLength(1_800);
+    expect((await cachedPage("old-1800")).title).toBe("Task 1800");
+
+    minutesPass();
+    notion.edit("old-1700", statusOf("Not started"));
+    expect(await syncNotion()).toMatchObject({
+      todos: 1_802,
+      gone: 0,
+      changedPageIds: ["old-1700"],
+    });
   });
 });
 

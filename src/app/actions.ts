@@ -9,7 +9,7 @@ import {
   parseDateTimeLocal,
   rangeEndAfterMove,
 } from "@/lib/date-utils";
-import { db, schema } from "@/lib/db";
+import { db, notionCategoryColumns, notionPageColumns, schema, todoistTaskColumns } from "@/lib/db";
 import { extractPriority, extractProject, toTodoistApiPriority } from "@/lib/quick-add";
 import { extractDue } from "@/lib/quick-add-due";
 import { SIGNED_OUT } from "@/lib/signed-out";
@@ -339,7 +339,7 @@ async function writeDue({ todoistTaskId, notionPageId }: TaskSides, due: DueInpu
     const token = process.env.TODOIST_TOKEN;
     if (!token) throw new Error("TODOIST_TOKEN missing");
     const [task] = await db
-      .select()
+      .select(todoistTaskColumns)
       .from(schema.todoistTasks)
       .where(eq(schema.todoistTasks.id, todoistTaskId));
     const recurrence = readRecurrence(task);
@@ -369,7 +369,7 @@ async function writeDue({ todoistTaskId, notionPageId }: TaskSides, due: DueInpu
 
   if (notionPageId) {
     const [page] = await db
-      .select()
+      .select(notionPageColumns)
       .from(schema.notionPages)
       .where(eq(schema.notionPages.id, notionPageId));
     const dateEnd =
@@ -401,10 +401,10 @@ function dueForDay(day: string | null, current: PairFields["date"]): DueInput | 
 /** The date the dashboard shows for a sub-task. See `notionToSubtask`. */
 async function shownDate({ notionPageId, todoistTaskId }: TaskSides): Promise<PairFields["date"]> {
   const [page] = notionPageId
-    ? await db.select().from(schema.notionPages).where(eq(schema.notionPages.id, notionPageId))
+    ? await db.select(notionPageColumns).from(schema.notionPages).where(eq(schema.notionPages.id, notionPageId))
     : [];
   const [task] = todoistTaskId
-    ? await db.select().from(schema.todoistTasks).where(eq(schema.todoistTasks.id, todoistTaskId))
+    ? await db.select(todoistTaskColumns).from(schema.todoistTasks).where(eq(schema.todoistTasks.id, todoistTaskId))
     : [];
   return pickPairDate(
     page ? pairFieldsFromNotion(page).date : null,
@@ -798,7 +798,7 @@ export async function createTripAction(args: {
   if (!process.env.NOTION_TOKEN) return { ok: false, error: "NOTION_TOKEN missing" };
 
   try {
-    const categories = await db.select().from(schema.notionCategories);
+    const categories = await db.select(notionCategoryColumns).from(schema.notionCategories);
     const travel = categories.find((c) => isTravelEventsCategory(c.title));
     if (!travel) return { ok: false, error: "Travel/Events category not found" };
 

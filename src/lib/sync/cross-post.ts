@@ -1,10 +1,11 @@
 import { eq } from "drizzle-orm";
-import { db, schema } from "@/lib/db";
+import { db, notionCategoryColumns, notionPageColumns, schema, todoistTaskColumns } from "@/lib/db";
 import {
   IN_PROGRESS_LABEL,
   notionShouldMirrorToTodoist,
   pairFieldsFromNotion,
   PRIORITY_NOTION_TO_TODOIST,
+  type NotionPage,
 } from "@/lib/sync/mappings";
 import { createTodoPageFromTodoistMirror } from "@/lib/sync/notion";
 import {
@@ -16,11 +17,11 @@ import { addTodoistTask, getMirrorProject, todoistDueArgs } from "@/lib/sync/tod
 
 /** Sub-task → parent row title; top-level → category title when set (Notion “project” context). */
 async function notionProjectNameLabel(
-  p: typeof schema.notionPages.$inferSelect,
+  p: Pick<NotionPage, "parentId" | "categoryId">,
 ): Promise<string | null> {
   if (p.parentId) {
     const [parent] = await db
-      .select()
+      .select(notionPageColumns)
       .from(schema.notionPages)
       .where(eq(schema.notionPages.id, p.parentId));
     const name = parent?.title?.trim();
@@ -28,7 +29,7 @@ async function notionProjectNameLabel(
   }
   if (p.categoryId) {
     const [cat] = await db
-      .select()
+      .select(notionCategoryColumns)
       .from(schema.notionCategories)
       .where(eq(schema.notionCategories.id, p.categoryId));
     return cat?.title?.trim() || null;
@@ -54,7 +55,7 @@ export async function pushNotionPageToTodoist(
     .where(eq(schema.taskLinks.notionPageId, notionPageId));
   if (existing) throw new Error("This Notion task is already linked to Todoist");
 
-  const [p] = await db.select().from(schema.notionPages).where(eq(schema.notionPages.id, notionPageId));
+  const [p] = await db.select(notionPageColumns).from(schema.notionPages).where(eq(schema.notionPages.id, notionPageId));
   if (!p) throw new Error("Notion page not found");
   if (p.archived || p.ignore) throw new Error("Cannot sync archived or ignored tasks");
   if (!notionShouldMirrorToTodoist(p)) {
@@ -120,11 +121,11 @@ export async function pushTodoistTaskToNotion(
     .where(eq(schema.taskLinks.todoistTaskId, todoistTaskId));
   if (existing) throw new Error("This Todoist task is already linked to Notion");
 
-  const [row] = await db.select().from(schema.todoistTasks).where(eq(schema.todoistTasks.id, todoistTaskId));
+  const [row] = await db.select(todoistTaskColumns).from(schema.todoistTasks).where(eq(schema.todoistTasks.id, todoistTaskId));
   if (!row) throw new Error("Todoist task not found");
 
   const [parentPage] = await db
-    .select()
+    .select(notionPageColumns)
     .from(schema.notionPages)
     .where(eq(schema.notionPages.id, notionParentPageId));
   if (!parentPage) throw new Error("Parent Notion page not found");

@@ -18,7 +18,6 @@ export const aPage = (changes: Partial<NotionPage> = {}): NotionPage => ({
   notes: null,
   archived: false,
   ignore: false,
-  raw: {},
   updatedAt: new Date("2026-08-05T09:00:00.000Z"),
   lastSyncedAt: new Date("2026-08-05T09:00:00.000Z"),
   ...changes,

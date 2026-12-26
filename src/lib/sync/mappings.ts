@@ -6,7 +6,8 @@ import type { schema } from "@/lib/db";
 import { formatDateOnlyLocal } from "@/lib/date-utils";
 import { todoistDueHasTime, type TodoistDueLike } from "@/lib/todoist-due";
 
-export type NotionPage = InferSelectModel<typeof schema.notionPages>;
+/** Without `raw`, which nothing may read: see `notionPageColumns`. */
+export type NotionPage = Omit<InferSelectModel<typeof schema.notionPages>, "raw">;
 export type TodoistTask = InferSelectModel<typeof schema.todoistTasks>;
 
 export const PRIORITY_NOTION_TO_TODOIST: Record<
@@ -29,21 +30,15 @@ export const IN_PROGRESS_LABEL = "in-progress";
 
 /**
  * Title key used to decide whether two rows are talking about the same task.
- * A heuristic, never a substitute for `task_links` — it backs the link
- * proposals in `link-backfill.ts` and the duplicate guard in
- * `mirror-backfill.ts`, both of which treat a match as a reason to ask or to
- * hold off rather than as a link.
+ * A heuristic, never a substitute for `task_links`: only a title that is one-for-one
+ * becomes a link (`link-adoption.ts`), and the create passes take any other match as
+ * a reason to hold off.
  */
 export function normalizeTitleForMatch(s: string): string {
   return s.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
-/**
- * Takes any row shaped like a Notion page rather than the full model, so bulk
- * callers can read through `notionPageColumns` and leave the fat `raw` column
- * on the server.
- */
-export function notionShouldMirrorToTodoist(p: Omit<NotionPage, "raw">): boolean {
+export function notionShouldMirrorToTodoist(p: NotionPage): boolean {
   if (p.archived || p.ignore) return false;
   if (p.status === "Done") return false;
   return Boolean(p.dateStart || p.focus === "Yes" || p.parentId);
@@ -78,7 +73,7 @@ export type PairFields = {
   priority: NotionPage["priority"];
 };
 
-export function pairFieldsFromNotion(p: Omit<NotionPage, "raw">): PairFields {
+export function pairFieldsFromNotion(p: NotionPage): PairFields {
   return {
     title: p.title,
     status: p.status,

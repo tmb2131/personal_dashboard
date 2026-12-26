@@ -28,7 +28,7 @@
  */
 
 import { eq, inArray, isNull, lt, or } from "drizzle-orm";
-import { db, schema } from "@/lib/db";
+import { db, notionPageColumns, schema, todoistTaskColumns } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
 import { mapBoundedConcurrent } from "@/lib/sync/concurrency";
 import { adoptExactTitleMatches, type LinkAdoptionSummary } from "@/lib/sync/link-adoption";
@@ -233,8 +233,8 @@ async function scanTaskLinks(): Promise<DriftSummary> {
   const notionPageIds = [...new Set(links.map((l) => l.notionPageId))];
   const todoistTaskIds = [...new Set(links.map((l) => l.todoistTaskId))];
   const [pages, tasks] = await Promise.all([
-    db.select().from(schema.notionPages).where(inArray(schema.notionPages.id, notionPageIds)),
-    db.select().from(schema.todoistTasks).where(inArray(schema.todoistTasks.id, todoistTaskIds)),
+    db.select(notionPageColumns).from(schema.notionPages).where(inArray(schema.notionPages.id, notionPageIds)),
+    db.select(todoistTaskColumns).from(schema.todoistTasks).where(inArray(schema.todoistTasks.id, todoistTaskIds)),
   ]);
   const pageById = new Map(pages.map((p) => [p.id, p]));
   const taskById = new Map(tasks.map((t) => [t.id, t]));

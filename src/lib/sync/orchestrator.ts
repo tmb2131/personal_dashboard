@@ -17,7 +17,7 @@
 import { TodoistApi } from "@doist/todoist-api-typescript";
 import { and, eq, isNull, lt, ne, or, type SQL } from "drizzle-orm";
 import { rangeEndAfterMove } from "@/lib/date-utils";
-import { db, schema } from "@/lib/db";
+import { db, notionPageColumns, schema, todoistTaskColumns } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
 import {
   IN_PROGRESS_LABEL,
@@ -152,8 +152,8 @@ async function loadPair(
   link: Pick<TaskLinkRow, "notionPageId" | "todoistTaskId">,
 ): Promise<Pair | null> {
   const [[page], [task]] = await Promise.all([
-    db.select().from(schema.notionPages).where(eq(schema.notionPages.id, link.notionPageId)),
-    db.select().from(schema.todoistTasks).where(eq(schema.todoistTasks.id, link.todoistTaskId)),
+    db.select(notionPageColumns).from(schema.notionPages).where(eq(schema.notionPages.id, link.notionPageId)),
+    db.select(todoistTaskColumns).from(schema.todoistTasks).where(eq(schema.todoistTasks.id, link.todoistTaskId)),
   ]);
   return page && task ? { page, task } : null;
 }
@@ -403,7 +403,7 @@ async function clearPending(linkId: string) {
 async function isPageStillDone(notionPageId: string): Promise<boolean> {
   const { errors } = await syncNotionEntitiesByIds([notionPageId]);
   const [page] = await db
-    .select()
+    .select(notionPageColumns)
     .from(schema.notionPages)
     .where(eq(schema.notionPages.id, notionPageId));
   if (!page || isRemovedInNotion(page) || page.status !== "Done") return false;
@@ -847,10 +847,10 @@ export async function applyDashboardToggle(
   const notionTarget: "Not started" | "Done" = args.done ? "Done" : "Not started";
 
   const [page] = notionPageId
-    ? await db.select().from(schema.notionPages).where(eq(schema.notionPages.id, notionPageId))
+    ? await db.select(notionPageColumns).from(schema.notionPages).where(eq(schema.notionPages.id, notionPageId))
     : [];
   const [task] = todoistTaskId
-    ? await db.select().from(schema.todoistTasks).where(eq(schema.todoistTasks.id, todoistTaskId))
+    ? await db.select(todoistTaskColumns).from(schema.todoistTasks).where(eq(schema.todoistTasks.id, todoistTaskId))
     : [];
 
   const notionAlready = !notionPageId || page?.status === notionTarget;

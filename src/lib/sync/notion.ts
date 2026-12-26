@@ -1,7 +1,7 @@
 import { Client, isFullPage, type PageObjectResponse } from "@notionhq/client";
-import { db, schema } from "@/lib/db";
-import { incoming, incomingDiffers, takeIncoming } from "@/lib/db/upsert";
-import { eq, inArray, lte, sql } from "drizzle-orm";
+import { db, notionPageColumns, schema } from "@/lib/db";
+import { inBatches, incoming, incomingDiffers, takeIncoming } from "@/lib/db/upsert";
+import { and, eq, inArray, lt, lte, sql } from "drizzle-orm";
 import {
   formatDateOnlyLocal,
   parseDateOnlyLocalStrict,
@@ -207,31 +207,50 @@ const CATEGORY_CONTENT = { title: categories.title, archived: categories.archive
  * `readAt` is when the pages were asked for. A row stored after that came from a
  * webhook that overtook this read, and what it holds is newer.
  *
- * Resolves with the ids of the pages that are new, or say something else now.
+ * Resolves with the ids of the pages that are new, or say something else now. The
+ * others aren't mentioned: there are more of them every week, and what the database
+ * sends back counts (see `notionPageColumns`).
  */
 async function upsertPages(
   rows: ReturnType<typeof mapTodoPageRow>[],
   readAt: Date,
 ): Promise<string[]> {
-  if (!rows.length) return [];
-  const stored = await db
-    .insert(pages)
-    .values(rows)
-    .onConflictDoUpdate({
-      target: pages.id,
-      set: {
-        ...takeIncoming({ ...PAGE_CONTENT, raw: pages.raw, lastSyncedAt: pages.lastSyncedAt }),
-        updatedAt: sql`CASE WHEN ${incomingDiffers(PAGE_CONTENT)} THEN ${incoming(pages.updatedAt)} ELSE ${pages.updatedAt} END`,
-      },
-      setWhere: lte(pages.lastSyncedAt, readAt),
-    })
-    .returning({ id: pages.id, updatedAt: pages.updatedAt });
+  const changed: string[] = [];
+  for (const batch of inBatches(rows)) {
+    const written = await db
+      .insert(pages)
+      .values(batch)
+      .onConflictDoUpdate({
+        target: pages.id,
+        set: takeIncoming({
+          ...PAGE_CONTENT,
+          raw: pages.raw,
+          updatedAt: pages.updatedAt,
+          lastSyncedAt: pages.lastSyncedAt,
+        }),
+        setWhere: and(incomingDiffers(PAGE_CONTENT), lte(pages.lastSyncedAt, readAt)),
+      })
+      .returning({ id: pages.id });
+    changed.push(...written.map((row) => row.id));
+    if (written.length === batch.length) continue;
 
-  const offered = new Map(rows.map((row) => [row.id, row.updatedAt.getTime()]));
-  return stored.filter((row) => row.updatedAt.getTime() === offered.get(row.id)).map((row) => row.id);
+    await db
+      .update(pages)
+      .set({ lastSyncedAt: batch[0].lastSyncedAt })
+      .where(
+        and(
+          inArray(
+            pages.id,
+            batch.map((row) => row.id),
+          ),
+          lte(pages.lastSyncedAt, readAt),
+        ),
+      );
+  }
+  return changed;
 }
 
-/** The same for categories. */
+/** The same for categories, of which there are only ever a few. */
 async function upsertCategories(rows: ReturnType<typeof mapCategoryRow>[], readAt: Date) {
   if (!rows.length) return;
   await db
@@ -346,12 +365,12 @@ type VanishCandidate = { id: string; archived: boolean; lastSyncedAt: Date };
 async function archiveVanishedPages(
   cached: VanishCandidate[],
   seenIds: Set<string>,
-  syncStartedAt: Date,
+  syncedBefore: Date,
 ): Promise<string[]> {
   const candidates = selectVanishedPageIds({
     cached,
     seenIds,
-    syncedBefore: new Date(syncStartedAt.getTime() - VANISHED_GRACE_MS),
+    syncedBefore,
     limit: VANISHED_CHECKS_PER_SYNC,
   });
   const gone: string[] = [];
@@ -407,11 +426,13 @@ export async function syncNotion(): Promise<SyncNotionResult> {
   // than an empty database, so it is no reason to go looking.
   let gone: string[] = [];
   try {
+    const syncedBefore = new Date(syncStartedAt.getTime() - VANISHED_GRACE_MS);
     const [cachedPages, cachedCategories] = await Promise.all([
       todoPages.length
         ? db
             .select({ id: pages.id, archived: pages.archived, lastSyncedAt: pages.lastSyncedAt })
             .from(pages)
+            .where(and(eq(pages.archived, false), lt(pages.lastSyncedAt, syncedBefore)))
         : [],
       categoryPages.length
         ? db
@@ -421,12 +442,13 @@ export async function syncNotion(): Promise<SyncNotionResult> {
               lastSyncedAt: categories.lastSyncedAt,
             })
             .from(categories)
+            .where(and(eq(categories.archived, false), lt(categories.lastSyncedAt, syncedBefore)))
         : [],
     ]);
     gone = await archiveVanishedPages(
       [...cachedPages, ...cachedCategories],
       new Set([...todoPages, ...categoryPages].map((page) => page.id)),
-      syncStartedAt,
+      syncedBefore,
     );
   } catch (e) {
     await logAudit({ source: "notion-sync", op: "pages_gone_error", error: (e as Error).message });
@@ -767,7 +789,7 @@ export async function updateNotionTaskParent(
   if (!parentPageId) throw new Error("Missing parent page");
 
   const [parentPage] = await db
-    .select()
+    .select(notionPageColumns)
     .from(schema.notionPages)
     .where(eq(schema.notionPages.id, parentPageId));
   if (!parentPage) throw new Error("Parent Notion page not found");

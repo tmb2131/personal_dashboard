@@ -43,7 +43,7 @@ import { normalizeProjectName } from "@/lib/sync/todoist-projects";
 /**
  * Most tasks one run will move. Each costs a move plus the read that syncs the
  * new project back, on an API budget already shared with a full refresh, the
- * drift scan and both create passes inside a 60s function. The first run after
+ * drift scan and both create passes, all within five minutes. The first run after
  * this ships has however long the inbox has been drifting behind it; every run
  * after that has a handful at most. `remaining` reports what is left so the UI
  * can say "run it again" rather than quietly truncating.

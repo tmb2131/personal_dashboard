@@ -11,20 +11,22 @@
  * Reconcile now closes that gap on the same cadence it fixes drift.
  */
 
-import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
-import { db, notionPageColumns, schema } from "@/lib/db";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { db, schema } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
 import { mapBoundedConcurrent } from "@/lib/sync/concurrency";
 import { pushNotionPageToTodoist } from "@/lib/sync/cross-post";
 import { normalizeTitleForMatch } from "@/lib/sync/mappings";
 import { selectMirrorCandidates } from "@/lib/sync/mirror-backfill-utils";
 import { getMirrorProject } from "@/lib/sync/todoist";
+import { unlinkedNotionTasks, unlinkedTodoistTasks } from "@/lib/sync/unlinked";
 
 /**
  * Most tasks one run will create. The first run after this shipped has a whole
  * backlog behind it, and emptying it into Todoist in one go — on an API budget
- * shared with the drift pass, inside a 60s function — is worse than spreading it
- * over a few runs. `remaining` reports what is left so the UI can say so.
+ * shared with the drift pass, in a function that has five minutes for all of it — is
+ * worse than spreading it over a few runs. `remaining` reports what is left so the UI
+ * can say so.
  */
 export const MIRROR_BACKFILL_LIMIT = 25;
 
@@ -129,42 +131,14 @@ export async function createMissingTodoistMirrors(options?: {
     return summary;
   }
 
-  const [links, pages, openTasks] = await Promise.all([
-    db
-      .select({
-        notionPageId: schema.taskLinks.notionPageId,
-        todoistTaskId: schema.taskLinks.todoistTaskId,
-      })
-      .from(schema.taskLinks),
-    db
-      .select(notionPageColumns)
-      .from(schema.notionPages)
-      .where(
-        and(
-          isNotNull(schema.notionPages.parentId),
-          eq(schema.notionPages.archived, false),
-          eq(schema.notionPages.ignore, false),
-          onlyPageIds ? inArray(schema.notionPages.id, onlyPageIds) : undefined,
-        ),
-      ),
-    db
-      .select({ id: schema.todoistTasks.id, content: schema.todoistTasks.content })
-      .from(schema.todoistTasks)
-      .where(eq(schema.todoistTasks.checked, false)),
+  const [pages, tasks] = await Promise.all([
+    unlinkedNotionTasks(onlyPageIds),
+    unlinkedTodoistTasks(),
   ]);
-
-  const linkedNotionPageIds = new Set(links.map((l) => l.notionPageId));
-  const linkedTodoistTaskIds = new Set(links.map((l) => l.todoistTaskId));
-  const unlinkedTodoistTitles = new Set(
-    openTasks
-      .filter((t) => !linkedTodoistTaskIds.has(t.id))
-      .map((t) => normalizeTitleForMatch(t.content)),
-  );
 
   const selection = selectMirrorCandidates({
     pages,
-    linkedNotionPageIds,
-    unlinkedTodoistTitles,
+    unlinkedTodoistTitles: new Set(tasks.map((t) => normalizeTitleForMatch(t.content))),
     limit: MIRROR_BACKFILL_LIMIT,
   });
 

@@ -9,7 +9,8 @@ import {
 /**
  * Covers the half of the Todoist → Notion backfill that decides *what* to
  * create and *where* it goes. The creating half is Notion API calls and is not
- * exercised here.
+ * exercised here. Which tasks it gets to choose from is tested in
+ * `unlinked.test.ts`.
  */
 
 const DAY = 86_400_000;
@@ -35,7 +36,6 @@ function task(over: Partial<NotionMirrorCandidate> & { id: string }): NotionMirr
 function select(
   tasks: NotionMirrorCandidate[],
   over: {
-    linked?: string[];
     excludedProjectIds?: string[];
     unlinkedNotionTitles?: string[];
     limit?: number;
@@ -43,7 +43,6 @@ function select(
 ) {
   return selectNotionMirrorCandidates({
     tasks,
-    linkedTodoistTaskIds: new Set(over.linked ?? []),
     excludedProjectIds: new Set(over.excludedProjectIds ?? []),
     unlinkedNotionTitles: new Set(over.unlinkedNotionTitles ?? []),
     limit: over.limit ?? 20,
@@ -60,16 +59,6 @@ describe("selectNotionMirrorCandidates", () => {
     expect(ids(result.create)).toEqual(["ar-glasses"]);
     expect(result.titleMatched).toEqual([]);
     expect(result.remaining).toEqual([]);
-  });
-
-  it("skips tasks that already have a link", () => {
-    const rows = [task({ id: "linked" }), task({ id: "unlinked" })];
-    expect(ids(select(rows, { linked: ["linked"] }).create)).toEqual(["unlinked"]);
-  });
-
-  it("skips completed tasks", () => {
-    const rows = [task({ id: "done", checked: true }), task({ id: "open" })];
-    expect(ids(select(rows).create)).toEqual(["open"]);
   });
 
   it("leaves habits out: the Recurring project is not part of the sync", () => {
@@ -130,10 +119,8 @@ describe("selectNotionMirrorCandidates", () => {
       task({ id: "a", dueDate: new Date(T0.getTime() + DAY) }),
       task({ id: "b", dueDate: new Date(T0.getTime() + 2 * DAY) }),
       task({ id: "dupe", content: "already there" }),
-      task({ id: "linked" }),
     ];
     const result = select(rows, {
-      linked: ["linked"],
       unlinkedNotionTitles: ["already there"],
       limit: 1,
     });

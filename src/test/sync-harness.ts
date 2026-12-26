@@ -27,6 +27,7 @@ import { FakeNotion, type PageSeed } from "./fake-notion";
 import { FakeTodoist, type FakeDue, type TaskSeed } from "./fake-todoist";
 
 const deferred = vi.hoisted(() => ({ work: [] as Promise<unknown>[] }));
+const database = vi.hoisted(() => ({ rowsRead: 0 }));
 
 // The app talks to Neon over HTTP. Same Drizzle queries, same Postgres SQL, run
 // in-process instead.
@@ -35,11 +36,25 @@ vi.mock("drizzle-orm/neon-http", async () => {
     import("drizzle-orm/pglite"),
     import("@electric-sql/pglite"),
   ]);
+  class CountingPGlite extends PGlite {
+    override async query<T>(...args: Parameters<InstanceType<typeof PGlite>["query"]>) {
+      const result = await super.query<T>(...args);
+      database.rowsRead += result.rows.length;
+      return result;
+    }
+  }
   return {
     drizzle: (_connection: unknown, config: { schema: Record<string, unknown> }) =>
-      drizzle({ client: new PGlite(), schema: config.schema }),
+      drizzle({ client: new CountingPGlite(), schema: config.schema }),
   };
 });
+
+/** How many rows the database sends back while `run` runs. */
+export async function rowsReadBy(run: () => Promise<unknown>) {
+  const before = database.rowsRead;
+  await run();
+  return database.rowsRead - before;
+}
 
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
 

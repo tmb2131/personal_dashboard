@@ -11,6 +11,17 @@ type Columns = Record<string, AnyPgColumn>;
 
 export const incoming = (column: AnyPgColumn): SQL => sql`excluded.${sql.identifier(column.name)}`;
 
+/**
+ * Rows for one statement at a time. Postgres takes at most 65,535 values in one,
+ * which is 3,449 pages. Finished ones count as well, so without this the sync would
+ * work for years and then stop for good.
+ */
+export function inBatches<T>(rows: T[], size = 500): T[][] {
+  return Array.from({ length: Math.ceil(rows.length / size) }, (_, i) =>
+    rows.slice(i * size, (i + 1) * size),
+  );
+}
+
 /** Take every one of `columns` from the incoming row. */
 export function takeIncoming<T extends Columns>(columns: T) {
   return Object.fromEntries(

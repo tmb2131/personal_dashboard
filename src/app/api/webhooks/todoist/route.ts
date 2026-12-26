@@ -18,6 +18,10 @@ import { MAX_WEBHOOK_BODY_BYTES, isProductionRuntime, webhookFingerprint } from 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
+/**
+ * Anyone can call this address, so nothing goes to the database until the signature
+ * has been checked. What is refused before that only reaches the server log.
+ */
 export async function POST(req: NextRequest) {
   const body = await req.text();
   if (body.length > MAX_WEBHOOK_BODY_BYTES) {
@@ -26,20 +30,14 @@ export async function POST(req: NextRequest) {
 
   const secret = process.env.TODOIST_WEBHOOK_SECRET;
   if (!secret && isProductionRuntime()) {
-    await logAudit({
-      source: "webhook-todoist",
-      op: "missing_secret_rejected",
-    });
+    console.error("[todoist-webhook] refused: TODOIST_WEBHOOK_SECRET is not set");
     return NextResponse.json({ error: "webhook secret is required in production" }, { status: 503 });
   }
   if (secret) {
     const sig = req.headers.get("x-todoist-hmac-sha256") ?? "";
     const expected = crypto.createHmac("sha256", secret).update(body).digest("base64");
     if (!secretsMatch(sig, expected)) {
-      await logAudit({
-        source: "webhook-todoist",
-        op: "signature_invalid",
-      });
+      console.warn("[todoist-webhook] refused: wrong signature");
       return NextResponse.json({ error: "invalid signature" }, { status: 401 });
     }
   }

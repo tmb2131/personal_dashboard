@@ -1,11 +1,13 @@
-import { and, eq, gt, gte, lte, or } from "drizzle-orm";
+import { and, between, eq, gt, gte, inArray, isNull, lte, ne, or } from "drizzle-orm";
 import type { InferSelectModel } from "drizzle-orm";
 import { eventsByDay, type DayGroupedEvents } from "@/lib/calendar-days";
 import {
   db,
+  gcalEventColumns,
   notionCategoryColumns,
   notionPageColumns,
   schema,
+  todoistProjectColumns,
   todoistTaskColumns,
 } from "@/lib/db";
 import { bySoonest, dueSortMs, nextSubtask } from "@/lib/subtask-order";
@@ -21,16 +23,12 @@ import { pairFieldsFromNotion, pairFieldsFromTodoist, pickPairDate } from "@/lib
 import {
   collectRecurringProjectIds,
   normalizeProjectName,
+  TODOIST_INBOX_FLAGS,
   TODOIST_INBOX_PROJECT_NAME,
 } from "@/lib/sync/todoist-projects";
+import type { NotionPage, TodoistTask } from "@/lib/sync/mappings";
 
-// `raw` is excluded: it is never read, and fetching it on every render was the
-// bulk of this project's Neon transfer. See `notionPageColumns` in lib/db.
-export type NotionPage = Omit<InferSelectModel<typeof schema.notionPages>, "raw">;
-export type NotionCategory = Omit<InferSelectModel<typeof schema.notionCategories>, "raw">;
-export type TodoistTask = InferSelectModel<typeof schema.todoistTasks>;
-export type TodoistProject = InferSelectModel<typeof schema.todoistProjects>;
-export type TaskLink = InferSelectModel<typeof schema.taskLinks>;
+type TodoistProject = InferSelectModel<typeof schema.todoistProjects>;
 
 export type Subtask = {
   key: string;
@@ -85,9 +83,8 @@ export type Project = {
   dateEnd: Date | null;
   keyNextStep: string | null;
   notes: string | null;
+  /** The open ones, and what was finished or due today. */
   subtasks: Subtask[];
-  totalSubtasks: number;
-  doneSubtasks: number;
   openSubtasks: number;
   daysSinceUpdate: number | null;
 };
@@ -201,17 +198,10 @@ function todoistDueHasTime(t: TodoistTask): boolean {
 }
 
 function isTodoistInboxProject(project: TodoistProject): boolean {
-  const raw = project.raw as {
-    inbox_project?: boolean;
-    is_inbox_project?: boolean;
-    isInboxProject?: boolean;
-  } | null;
-
+  const raw = project.raw as Record<string, unknown> | null;
   return (
     normalizeProjectName(project.name) === TODOIST_INBOX_PROJECT_NAME ||
-    raw?.inbox_project === true ||
-    raw?.is_inbox_project === true ||
-    raw?.isInboxProject === true
+    TODOIST_INBOX_FLAGS.some((flag) => raw?.[flag] === true)
   );
 }
 
@@ -240,7 +230,51 @@ function sortProjectsByNextStepDue(a: Project, b: Project): number {
   const ad = a.daysSinceUpdate ?? 999;
   const bd = b.daysSinceUpdate ?? 999;
   if (ad !== bd) return ad - bd;
-  return b.openSubtasks - a.openSubtasks;
+  return b.openSubtasks - a.openSubtasks || a.title.localeCompare(b.title);
+}
+
+/**
+ * Which pages, tasks and links the dashboard needs.
+ *
+ * Finished tasks stay in the database, apart from those finished or due today: no
+ * list shows any other. There are more of them every day, and all of them used to
+ * come along with every page load, and then on to the browser.
+ *
+ * The other half of anything that is shown comes along whatever its state, because
+ * the two halves of a task are only right together.
+ */
+function rowsToShow(todayStart: Date, todayEnd: Date) {
+  const { notionPages: page, todoistTasks: task, taskLinks: link } = schema;
+  const byItself = {
+    page: and(
+      eq(page.archived, false),
+      or(
+        isNull(page.status),
+        ne(page.status, "Done"),
+        gte(page.updatedAt, todayStart),
+        between(page.dateStart, todayStart, todayEnd),
+        // Projects, trips and whatever else has tasks under it, for their titles.
+        isNull(page.parentId),
+        inArray(page.id, db.select({ id: page.parentId }).from(page)),
+      ),
+    ),
+    task: or(
+      eq(task.checked, false),
+      gte(task.updatedAt, todayStart),
+      between(task.dueDate, todayStart, todayEnd),
+    ),
+  };
+  const links = or(
+    inArray(link.notionPageId, db.select({ id: page.id }).from(page).where(byItself.page)),
+    inArray(link.todoistTaskId, db.select({ id: task.id }).from(task).where(byItself.task)),
+  );
+  const linkedPages = db.select({ id: link.notionPageId }).from(link).where(links);
+  const linkedTasks = db.select({ id: link.todoistTaskId }).from(link).where(links);
+  return {
+    pages: and(eq(page.archived, false), or(byItself.page, inArray(page.id, linkedPages))),
+    tasks: or(byItself.task, inArray(task.id, linkedTasks)),
+    links,
+  };
 }
 
 export async function loadDashboard(now = new Date()): Promise<DashboardData> {
@@ -253,6 +287,7 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
   // Read first. A change that lands in between then costs one redraw too many. The
   // other way round, this would already count it, and the page would never show it.
   const dataVersion = await getDataVersion();
+  const shown = rowsToShow(todayStart, todayEnd);
   const [
     events,
     pages,
@@ -264,7 +299,7 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
   ] = await Promise.all([
     // Everything that touches the coming days, so also what began before them.
     db
-      .select()
+      .select(gcalEventColumns)
       .from(schema.gcalEvents)
       .where(
         and(
@@ -272,14 +307,17 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
           or(gte(schema.gcalEvents.start, todayStart), gt(schema.gcalEvents.end, todayStart)),
         ),
       ),
-    db
-      .select(notionPageColumns)
-      .from(schema.notionPages)
-      .where(eq(schema.notionPages.archived, false)),
+    db.select(notionPageColumns).from(schema.notionPages).where(shown.pages),
     db.select(notionCategoryColumns).from(schema.notionCategories),
-    db.select(todoistTaskColumns).from(schema.todoistTasks),
-    db.select().from(schema.taskLinks),
-    db.select().from(schema.todoistProjects),
+    db.select(todoistTaskColumns).from(schema.todoistTasks).where(shown.tasks),
+    db
+      .select({
+        notionPageId: schema.taskLinks.notionPageId,
+        todoistTaskId: schema.taskLinks.todoistTaskId,
+      })
+      .from(schema.taskLinks)
+      .where(shown.links),
+    db.select(todoistProjectColumns).from(schema.todoistProjects),
     db.select().from(schema.syncState),
   ]);
   // Whichever ran most recently. `lastIncrementalAt ?? lastFullSyncAt` would
@@ -419,7 +457,6 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
 
   function buildProject(p: NotionPage): Project {
     const subs = subtasksByParent.get(p.id) ?? [];
-    const doneSubtasks = subs.filter((s) => s.done).length;
     const cat = p.categoryId ? categoryById.get(p.categoryId) : undefined;
     const parentTitle = p.parentId ? pageById.get(p.parentId)?.title : null;
     const resolvedTitle =
@@ -444,9 +481,7 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
       keyNextStep: p.keyNextStep,
       notes: p.notes,
       subtasks: subs,
-      totalSubtasks: subs.length,
-      doneSubtasks,
-      openSubtasks: subs.length - doneSubtasks,
+      openSubtasks: subs.filter((s) => !s.done).length,
       daysSinceUpdate: days,
     };
   }
@@ -529,13 +564,18 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
     }
   }
   overdueTasks.sort(bySoonest);
-  // Most of a day's tasks have no time, so the priority decides among them. What is
-  // left stays in the order it came in, which keeps a project's tasks together.
+  // Most of a day's tasks have no time, so the priority decides among them, and then
+  // the project, which keeps its tasks together. The title settles the rest. Without
+  // it a task would jump down the list on every edit, because that is where the
+  // database puts a row that was written last.
   todayTasks.sort(
     (a, b) =>
       Number(a.done) - Number(b.done) ||
       dueSortMs(a.date) - dueSortMs(b.date) ||
-      priorityRank(a) - priorityRank(b),
+      priorityRank(a) - priorityRank(b) ||
+      Number(a.projectTitle === null) - Number(b.projectTitle === null) ||
+      (a.projectTitle ?? "").localeCompare(b.projectTitle ?? "") ||
+      a.title.localeCompare(b.title),
   );
   personalTasks.sort(bySoonest);
   next7DaysTasks.sort(bySoonest);
@@ -547,11 +587,11 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
   // out projects that are in no view at all then.
   const isTrip = (p: Project) => isTravelEventsCategory(p.categoryTitle);
   const isLifeArea = (p: Project) => p.isLifeArea;
-  // Skip accidental empty rows in Notion (no title, no children, no notes/next step).
+  // Skip accidental empty rows in Notion (no title, nothing to do, no notes/next step).
   // The DB still contains them but they're noise on the dashboard.
   const isEmptyShell = (p: Project) =>
     normalizedTitle(p.title) === null &&
-    p.totalSubtasks === 0 &&
+    p.subtasks.length === 0 &&
     !p.keyNextStep &&
     !p.notes;
 
@@ -622,7 +662,7 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
     .sort((a, b) => {
       const ad = a.dateStart?.getTime() ?? Number.MAX_SAFE_INTEGER;
       const bd = b.dateStart?.getTime() ?? Number.MAX_SAFE_INTEGER;
-      return ad - bd;
+      return ad - bd || a.title.localeCompare(b.title);
     });
 
   // ----- Dateless trips (Travel/Events with no start date; exclude Done and empty shells)
@@ -639,7 +679,9 @@ export async function loadDashboard(now = new Date()): Promise<DashboardData> {
     });
 
   // ----- Life areas (top-level pages with focus = Life Area)
-  const lifeAreas = allProjects.filter((p) => p.isLifeArea);
+  const lifeAreas = allProjects
+    .filter((p) => p.isLifeArea)
+    .sort((a, b) => a.title.localeCompare(b.title));
 
   // ----- Meta for hero header
   const meetings = next3Days[0].events.filter((e) => !e.allDay);

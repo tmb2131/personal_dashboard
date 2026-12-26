@@ -54,8 +54,10 @@ vi.mock("@/lib/db", () => {
     },
     // Column projections that drop `raw`. The fake `select()` ignores its
     // argument and keys off the `from()` table, so these only need to exist.
+    gcalEventColumns: {},
     notionPageColumns: {},
     notionCategoryColumns: {},
+    todoistProjectColumns: {},
     todoistTaskColumns: {},
   };
 });

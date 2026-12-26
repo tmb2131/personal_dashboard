@@ -1,15 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { selectMirrorCandidates, type MirrorCandidate } from "./mirror-backfill-utils";
+import type { NotionPage } from "./mappings";
+import { selectMirrorCandidates } from "./mirror-backfill-utils";
 
 /**
  * Covers the half of the missing-mirror backfill that decides *what* to create.
- * The creating half is Todoist API calls and is not exercised here.
+ * The creating half is Todoist API calls and is not exercised here. Which pages it
+ * gets to choose from is tested in `unlinked.test.ts`.
  */
 
 const DAY = 86_400_000;
 const T0 = new Date("2026-09-08T09:00:00.000Z");
 
-function page(over: Partial<MirrorCandidate> & { id: string }): MirrorCandidate {
+function page(over: Partial<NotionPage> & { id: string }): NotionPage {
   return {
     categoryId: null,
     title: over.id,
@@ -33,22 +35,20 @@ function page(over: Partial<MirrorCandidate> & { id: string }): MirrorCandidate 
 }
 
 function select(
-  pages: MirrorCandidate[],
+  pages: NotionPage[],
   over: {
-    linked?: string[];
     unlinkedTodoistTitles?: string[];
     limit?: number;
   } = {},
 ) {
   return selectMirrorCandidates({
     pages,
-    linkedNotionPageIds: new Set(over.linked ?? []),
     unlinkedTodoistTitles: new Set(over.unlinkedTodoistTitles ?? []),
     limit: over.limit ?? 25,
   });
 }
 
-const ids = (rows: MirrorCandidate[]) => rows.map((p) => p.id);
+const ids = (rows: NotionPage[]) => rows.map((p) => p.id);
 
 describe("selectMirrorCandidates", () => {
   it("picks up a sub-task that has no Todoist mirror at all", () => {
@@ -62,29 +62,6 @@ describe("selectMirrorCandidates", () => {
 
   it("picks up an undated sub-task — a parent is reason enough to mirror", () => {
     expect(ids(select([page({ id: "no-date" })]).create)).toEqual(["no-date"]);
-  });
-
-  it("leaves top-level rows alone: those are projects, not tasks", () => {
-    const rows = [
-      page({ id: "project", parentId: null, dateStart: T0, focus: "Yes" }),
-      page({ id: "subtask" }),
-    ];
-    expect(ids(select(rows).create)).toEqual(["subtask"]);
-  });
-
-  it("skips pages that already have a link", () => {
-    const rows = [page({ id: "linked" }), page({ id: "unlinked" })];
-    expect(ids(select(rows, { linked: ["linked"] }).create)).toEqual(["unlinked"]);
-  });
-
-  it("skips archived, ignored and done rows", () => {
-    const rows = [
-      page({ id: "archived", archived: true }),
-      page({ id: "ignored", ignore: true }),
-      page({ id: "done", status: "Done" }),
-      page({ id: "open" }),
-    ];
-    expect(ids(select(rows).create)).toEqual(["open"]);
   });
 
   it("holds back a row whose title an unlinked Todoist task already carries", () => {
@@ -129,10 +106,8 @@ describe("selectMirrorCandidates", () => {
       page({ id: "b", dateStart: new Date(T0.getTime() + 2 * DAY) }),
       page({ id: "c", dateStart: new Date(T0.getTime() + 3 * DAY) }),
       page({ id: "dupe", title: "already there" }),
-      page({ id: "linked" }),
     ];
     const result = select(rows, {
-      linked: ["linked"],
       unlinkedTodoistTitles: ["already there"],
       limit: 1,
     });

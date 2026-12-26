@@ -6,7 +6,7 @@ import { logAudit } from "@/lib/sync/audit";
 import {
   ensureGcalWatchesHealthy,
   getCalendarClientFromRefresh,
-  syncGcalIncrementalForCalendar,
+  syncCalendar,
 } from "@/lib/sync/gcal";
 
 export const dynamic = "force-dynamic";
@@ -30,14 +30,8 @@ export async function POST(req: NextRequest) {
     .select()
     .from(schema.syncState)
     .where(eq(schema.syncState.channelId, channelId));
-  if (!row?.source.startsWith("gcal:")) {
-    await logAudit({
-      source: "webhook-gcal",
-      op: "unknown_channel",
-      payload: { channelId },
-    });
-    return NextResponse.json({ ok: true });
-  }
+  // An old channel, which Google keeps using until it ends, or somebody else.
+  if (!row?.source.startsWith("gcal:")) return NextResponse.json({ ok: true });
   if (row.resourceId && resourceId && row.resourceId !== resourceId) {
     await logAudit({
       source: "webhook-gcal",
@@ -68,10 +62,10 @@ async function runGcalWebhookWork({ calendarId }: { calendarId: string }) {
   }
 
   try {
-    const r = await syncGcalIncrementalForCalendar(cal, calendarId);
+    const r = await syncCalendar(cal, calendarId);
     await logAudit({
       source: "webhook-gcal",
-      op: "incremental",
+      op: "synced",
       payload: { calendarId, ...r },
     });
     try {

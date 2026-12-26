@@ -1,35 +1,25 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@/lib/auth";
-import { logAudit } from "@/lib/sync/audit";
+import { isFromScheduler } from "@/lib/secrets";
+import { forgetOldAudit, logAudit } from "@/lib/sync/audit";
 import { ensureGcalWatchesHealthy } from "@/lib/sync/gcal";
 import { replayOrphanWebhookEvents } from "@/lib/sync/orphan-replay";
-import { reconcileAllLinks } from "@/lib/sync/reconcile";
+import { runReconcile } from "@/lib/sync/reconcile";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+/** The most that Vercel's Hobby plan allows. The first run in a while has a lot to do. */
+export const maxDuration = 300;
 
 /**
- * Auth: accepts either a signed-in dashboard session OR a Vercel cron request authenticated
- * via `Authorization: Bearer ${CRON_SECRET}`. Vercel injects this header automatically when
- * `CRON_SECRET` is set in the project env.
- *
- * One Hobby cron slot, so this route does triple duty:
- *   1. Renew GCal push channels (the daily probe — webhooks don't always arrive in time
- *      to renew on their own, and the cron path is the only thing that fires on schedule).
- *   2. Replay any orphaned webhook events (acked but never completed — e.g. mid-deploy).
- *   3. Drift-scan all task_links (the original reconcile pass).
+ * The nightly round, started by the schedules in `vercel.json` and on GitHub:
+ *   1. Renew the calendar's push channels, which end after a while.
+ *   2. Redo webhooks that were acknowledged but never finished, by a deploy say.
+ *   3. Reconcile Notion and Todoist.
+ *   4. Clear out the audit log.
  */
 export async function POST(req: NextRequest) {
-  const cronSecret = process.env.CRON_SECRET;
-  const authHeader = req.headers.get("authorization");
-  const isCron =
-    !!cronSecret && authHeader === `Bearer ${cronSecret}`;
-
-  if (!isCron) {
-    const session = await auth();
-    if (!session) {
-      return NextResponse.json({ error: "unauth" }, { status: 401 });
-    }
+  if (!isFromScheduler(req.headers) && !(await auth())) {
+    return NextResponse.json({ error: "unauth" }, { status: 401 });
   }
 
   let watchError: string | null = null;
@@ -37,14 +27,25 @@ export async function POST(req: NextRequest) {
     await ensureGcalWatchesHealthy();
   } catch (e) {
     watchError = (e as Error).message;
-    await logAudit({
-      source: "reconcile",
-      op: "watch_health_error",
-      error: watchError,
-    });
+    await logAudit({ source: "reconcile", op: "watch_health_error", error: watchError });
   }
 
   const replay = await replayOrphanWebhookEvents();
-  const summary = await reconcileAllLinks();
-  return NextResponse.json({ ok: true, watchError, replay, ...summary });
+  const summary = await runReconcile();
+  await forgetOldAudit();
+
+  if (!summary) {
+    return NextResponse.json({ ok: true, skipped: "already running", watchError, replay });
+  }
+  // A schedule sees no more than the status, so that has to say when a whole step failed.
+  const error =
+    summary.refresh.notionError ??
+    summary.refresh.todoistError ??
+    summary.backfill.error ??
+    summary.notionBackfill.error ??
+    summary.refiled.error;
+  return NextResponse.json(
+    { ok: !error, error, watchError, replay, ...summary },
+    { status: error ? 500 : 200 },
+  );
 }

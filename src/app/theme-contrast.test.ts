@@ -60,6 +60,8 @@ const pairs: [string, string][] = [
   ["fg-subtle", "bg"],
   ["fg-subtle", "bg-elevated"],
   ["pill-fg", "pill-bg"],
+  ["accent-fg", "accent-soft"],
+  ["accent-fg", "bg-elevated"],
   ["danger", "bg"],
   ["danger", "bg-elevated"],
   ["warning", "bg"],

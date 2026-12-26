@@ -3,10 +3,10 @@ import { after } from "next/server";
 import crypto from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
+import { secretsMatch } from "@/lib/secrets";
 import { logAudit } from "@/lib/sync/audit";
-import { mirrorNotionFromTodoist, repairRecurringTodoistLink } from "@/lib/sync/orchestrator";
+import { mirrorNotionFromTodoist, settleDeletedTodoistTask } from "@/lib/sync/orchestrator";
 import {
-  deleteTodoistTaskCacheRow,
   markTodoistProjectArchived,
   syncTodoist,
   syncTodoistProjectsByIds,
@@ -18,6 +18,10 @@ import { MAX_WEBHOOK_BODY_BYTES, isProductionRuntime, webhookFingerprint } from 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
+/**
+ * Anyone can call this address, so nothing goes to the database until the signature
+ * has been checked. What is refused before that only reaches the server log.
+ */
 export async function POST(req: NextRequest) {
   const body = await req.text();
   if (body.length > MAX_WEBHOOK_BODY_BYTES) {
@@ -26,20 +30,14 @@ export async function POST(req: NextRequest) {
 
   const secret = process.env.TODOIST_WEBHOOK_SECRET;
   if (!secret && isProductionRuntime()) {
-    await logAudit({
-      source: "webhook-todoist",
-      op: "missing_secret_rejected",
-    });
+    console.error("[todoist-webhook] refused: TODOIST_WEBHOOK_SECRET is not set");
     return NextResponse.json({ error: "webhook secret is required in production" }, { status: 503 });
   }
   if (secret) {
     const sig = req.headers.get("x-todoist-hmac-sha256") ?? "";
     const expected = crypto.createHmac("sha256", secret).update(body).digest("base64");
-    if (!safeEqual(sig, expected)) {
-      await logAudit({
-        source: "webhook-todoist",
-        op: "signature_invalid",
-      });
+    if (!secretsMatch(sig, expected)) {
+      console.warn("[todoist-webhook] refused: wrong signature");
       return NextResponse.json({ error: "invalid signature" }, { status: 401 });
     }
   }
@@ -138,7 +136,7 @@ async function runTodoistWebhookWork({
     if (eventName.startsWith("item:")) {
       const id = extractTodoistTaskId(eventData);
       if (eventName === "item:deleted" && id) {
-        await deleteTodoistTaskCacheRow(id);
+        await settleDeletedTodoistTask(id);
         await logAudit({
           source: "webhook-todoist",
           op: "item_deleted",
@@ -158,20 +156,12 @@ async function runTodoistWebhookWork({
         return;
       }
 
-      const [before] = await db
-        .select()
-        .from(schema.todoistTasks)
-        .where(eq(schema.todoistTasks.id, id));
-
       const completed = eventName === "item:completed";
       const syncResult = await syncTodoistTasksByIds([id], {
         assumedCompletedIds: completed ? new Set([id]) : undefined,
       });
 
       try {
-        // Mirror completion against the original task id first. For recurring tasks, repairing the
-        // link before mirroring points to the new open instance and prevents the completed status
-        // from propagating to the app.
         await mirrorNotionFromTodoist(id);
       } catch (e) {
         await logAudit({
@@ -182,16 +172,10 @@ async function runTodoistWebhookWork({
         });
       }
 
-      let repairedTodoistTaskId: string | undefined;
-      if (completed && before?.dueIsRecurring) {
-        const rep = await repairRecurringTodoistLink(id);
-        if (rep.repaired) repairedTodoistTaskId = rep.newTodoistTaskId;
-      }
-
       await logAudit({
         source: "webhook-todoist",
         op: "incremental",
-        payload: { eventName, id, fingerprint, repairedTodoistTaskId, ...syncResult },
+        payload: { eventName, id, fingerprint, ...syncResult },
       });
       return;
     }
@@ -211,11 +195,6 @@ async function runTodoistWebhookWork({
       error: (e as Error).message,
     });
   }
-}
-
-function safeEqual(a: string, b: string) {
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
 
 function todoistIdToString(id: unknown): string | undefined {

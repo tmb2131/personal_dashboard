@@ -31,12 +31,8 @@ function ageLabel(d: Date | null, now: Date): string {
 async function main() {
   const { and, desc, eq, gte, like, lte } = await import("drizzle-orm");
   const { db, schema } = await import("../src/lib/db");
-  const {
-    calendarIds,
-    DEFAULT_CALENDAR_IDS,
-    shouldRefreshWindow,
-    WINDOW_REFRESH_INTERVAL_MS,
-  } = await import("../src/lib/sync/gcal");
+  const { DEFAULT_CALENDAR_IDS } = await import("../src/lib/calendars");
+  const { calendarIds, syncGcal } = await import("../src/lib/sync/gcal");
 
   const now = new Date();
 
@@ -95,16 +91,9 @@ async function main() {
     console.log("  no gcal rows — this calendar has never synced in this database");
   }
   for (const r of rows) {
-    const staleWindow = shouldRefreshWindow(r.lastFullSyncAt ?? null, now);
     console.log(`  ${r.source}`);
-    console.log(`    lastFullSyncAt    ${ageLabel(r.lastFullSyncAt ?? null, now)}`);
-    console.log(`    lastIncrementalAt ${ageLabel(r.lastIncrementalAt ?? null, now)}`);
-    console.log(`    cursor            ${r.cursor ? "set" : "none"}`);
-    console.log(
-      `    window refresh    ${staleWindow ? "DUE" : "fresh"} (interval ${
-        WINDOW_REFRESH_INTERVAL_MS / 3_600_000
-      }h)`,
-    );
+    console.log(`    last synced       ${ageLabel(r.lastFullSyncAt ?? null, now)}`);
+    console.log(`    push until        ${r.channelExpiresAt?.toISOString() ?? "not set up"}`);
   }
 
   const windowStart = new Date(now);
@@ -147,21 +136,17 @@ async function main() {
   }
 
   console.log("\n=== live sync attempt ===");
-  const { getCalendarClientFromRefresh, syncGcalIncrementalAll } = await import(
-    "../src/lib/sync/gcal"
-  );
-  const cal = await getCalendarClientFromRefresh();
-  if (!cal) {
-    console.log("  no client — GOOGLE_CLIENT_ID/SECRET/REFRESH_TOKEN must all be set");
-    return;
-  }
   try {
-    const result = await syncGcalIncrementalAll(cal);
-    console.log(`  calendars: ${result.calendars}, changed: ${result.changed}`);
-    for (const r of result.results) {
-      console.log(`    ${r.calendarId}: mode=${r.mode} upserted=${r.upserted} deleted=${r.deleted}`);
-    }
-    console.log("  Sync succeeded — reload the dashboard and the events should be there.");
+    // Only the server's own token here: there is no signed-in user to borrow one from.
+    const result = await syncGcal(async () => undefined);
+    console.log(
+      `  calendars: ${result.calendars}, events: ${result.events}, changed: ${result.changed}`,
+    );
+    console.log(
+      result.ok
+        ? "  Sync succeeded — reload the dashboard and the events should be there."
+        : `  FAILED for one calendar: ${result.error}`,
+    );
   } catch (e) {
     const err = e as { code?: number; message?: string; errors?: unknown };
     console.log(`  FAILED: ${err.message ?? String(e)}`);

@@ -26,11 +26,7 @@ export function collectNotionPageIdsFromPayload(body: Record<string, unknown>): 
   const data = body.data;
   if (data && typeof data === "object") {
     const d = data as Record<string, unknown>;
-    if (d.object === "page" || d.object === "data_source") push(d.id);
-    if (typeof d.parent === "object" && d.parent !== null) {
-      const p = d.parent as { id?: string };
-      push(p.id);
-    }
+    if (d.object === "page") push(d.id);
   }
 
   if (Array.isArray(body.events)) {

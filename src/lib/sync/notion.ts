@@ -1,10 +1,15 @@
-import { Client } from "@notionhq/client";
-import { db, schema } from "@/lib/db";
-import { eq, inArray, sql } from "drizzle-orm";
-import { parseDateOnlyLocalStrict, parseDateTimeLocal } from "@/lib/date-utils";
+import { Client, isFullPage, type PageObjectResponse } from "@notionhq/client";
+import { db, notionPageColumns, schema } from "@/lib/db";
+import { inBatches, incoming, incomingDiffers, takeIncoming } from "@/lib/db/upsert";
+import { and, eq, inArray, lt, lte, sql } from "drizzle-orm";
+import {
+  formatDateOnlyLocal,
+  parseDateOnlyLocalStrict,
+  parseDateTimeLocal,
+} from "@/lib/date-utils";
 import { todoistDueHasTime, type TodoistDueLike } from "@/lib/todoist-due";
 import { logAudit } from "@/lib/sync/audit";
-import { isNotionObjectNotFound, selectVanishedTodoPageIds } from "@/lib/sync/link-sync-rules";
+import { isNotionObjectNotFound, selectVanishedPageIds } from "@/lib/sync/link-sync-rules";
 import {
   notionStatusFromTodoist,
   PRIORITY_TODOIST_TO_NOTION,
@@ -76,6 +81,77 @@ function readText(p: AnyProp, key: string): string | null {
   return s || null;
 }
 
+/**
+ * The options the app knows, for each property it reads them from. They are
+ * Postgres enums, so storing any other name fails.
+ */
+const KNOWN_OPTIONS = {
+  Status: schema.notionStatus.enumValues,
+  Priority: schema.notionPriority.enumValues,
+  Focus: schema.notionFocus.enumValues,
+  "Trip Status": schema.notionTripStatus.enumValues,
+} as const;
+type OptionProperty = keyof typeof KNOWN_OPTIONS;
+type OptionOf<K extends OptionProperty> = (typeof KNOWN_OPTIONS)[K][number];
+
+function readOptionName(p: AnyProp, key: OptionProperty): string | null {
+  return key === "Status" || key === "Trip Status" ? readStatus(p, key) : readSelect(p, key);
+}
+
+/**
+ * The chosen option, or `null` for one the app has never heard of. Somebody can
+ * add an option in Notion at any time ("Blocked", say). That must not stop every
+ * other page from syncing, nor get overwritten because the app can't name it.
+ */
+function readOption<K extends OptionProperty>(p: AnyProp, key: K): OptionOf<K> | null {
+  const name = readOptionName(p, key);
+  return (KNOWN_OPTIONS[key] as readonly string[]).includes(name ?? "")
+    ? (name as OptionOf<K>)
+    : null;
+}
+
+/** Where a page has an option that `readOption` leaves out. */
+function unreadableOptions(properties: AnyProp): OptionProperty[] {
+  return (Object.keys(KNOWN_OPTIONS) as OptionProperty[]).filter(
+    (key) => readOptionName(properties, key) && !readOption(properties, key),
+  );
+}
+
+/** "Status: Blocked", for each of those on these pages. */
+function unknownOptions(pages: { properties: AnyProp }[]): string[] {
+  const names = pages.flatMap(({ properties }) =>
+    unreadableOptions(properties).map((key) => `${key}: ${readOptionName(properties, key)}`),
+  );
+  return [...new Set(names)].sort();
+}
+
+async function reportUnknownOptions(pages: { properties: AnyProp }[]) {
+  const options = unknownOptions(pages);
+  if (options.length) {
+    await logAudit({ source: "notion-sync", op: "unknown_options", payload: { options } });
+  }
+}
+
+/** The columns that the sync can't do without, and what is in them. */
+const NEEDED_COLUMNS = {
+  Status: "status",
+  Date: "date",
+  Priority: "select",
+  "Parent task": "relation",
+} as const;
+
+/**
+ * Renaming or removing a column in Notion takes it off every page. That looks as if
+ * somebody had cleared it everywhere, and the sync would do the same in Todoist. So
+ * without one of these, read nothing at all.
+ */
+function assertColumns(properties: AnyProp) {
+  for (const [name, type] of Object.entries(NEEDED_COLUMNS)) {
+    if ((properties[name] as Prop | undefined)?.type === type) continue;
+    throw new Error(`The To-Dos in Notion have no "${name}" column any more (type: ${type})`);
+  }
+}
+
 export type NotionTodoRowInput = {
   id: string;
   archived: boolean;
@@ -86,18 +162,19 @@ export type NotionTodoRowInput = {
 /** Map a To-Dos data-source row or retrieved page into a DB insert shape. */
 export function mapTodoPageRow(p: NotionTodoRowInput, syncedAt: Date) {
   const props = p.properties;
+  assertColumns(props);
   const date = readDate(props, "Date");
   return {
     id: p.id,
     categoryId: readRelationFirst(props, "Category"),
     title: readTitle(props) || "(untitled)",
-    status: (readStatus(props, "Status") ?? null) as never,
+    status: readOption(props, "Status"),
     dateStart: date.start,
     dateEnd: date.end,
     dateIsDatetime: date.isDatetime,
-    priority: (readSelect(props, "Priority") ?? null) as never,
-    focus: (readSelect(props, "Focus") ?? null) as never,
-    tripStatus: (readStatus(props, "Trip Status") ?? null) as never,
+    priority: readOption(props, "Priority"),
+    focus: readOption(props, "Focus"),
+    tripStatus: readOption(props, "Trip Status"),
     parentId: readRelationFirst(props, "Parent task"),
     keyNextStep: readText(props, "Key Next Step"),
     nextSteps: readText(props, "Next Steps"),
@@ -124,28 +201,167 @@ function mapCategoryRow(
   };
 }
 
-function sameTime(a: Date | null, b: Date | null) {
-  return (a?.getTime() ?? null) === (b?.getTime() ?? null);
+type PageRow = ReturnType<typeof mapTodoPageRow>;
+
+const pages = schema.notionPages;
+const categories = schema.notionCategories;
+
+/** Which part of a row holds which option. */
+const OPTION_FIELDS = {
+  Status: "status",
+  Priority: "priority",
+  Focus: "focus",
+  "Trip Status": "tripStatus",
+} as const satisfies Record<OptionProperty, keyof PageRow>;
+
+/** What Notion offers to choose from in a column, if it says so. */
+function offeredIn(column: Prop | undefined): string[] | undefined {
+  const { options } = (column?.[column.type ?? ""] ?? {}) as { options?: { name: string }[] };
+  return options?.map((option) => option.name);
 }
 
-function notionTodoRowsMatch(existing: NotionPage, next: ReturnType<typeof mapTodoPageRow>) {
-  return (
-    existing.categoryId === next.categoryId &&
-    existing.title === next.title &&
-    existing.status === next.status &&
-    sameTime(existing.dateStart, next.dateStart) &&
-    sameTime(existing.dateEnd, next.dateEnd) &&
-    existing.dateIsDatetime === next.dateIsDatetime &&
-    existing.priority === next.priority &&
-    existing.focus === next.focus &&
-    existing.tripStatus === next.tripStatus &&
-    existing.parentId === next.parentId &&
-    existing.keyNextStep === next.keyNextStep &&
-    existing.nextSteps === next.nextSteps &&
-    existing.notes === next.notes &&
-    existing.archived === next.archived &&
-    existing.ignore === next.ignore
+/**
+ * Somebody can rename an option in Notion, from "Done" to "Complete" say. The app
+ * can't read the new name, but the pages are what they were, so their rows go on
+ * saying so. Otherwise all finished tasks would look like ones that were opened again,
+ * and the sync would open them in Todoist too.
+ */
+async function keepRenamedOptions(rows: PageRow[]): Promise<PageRow[]> {
+  const unreadable = new Map(
+    rows.map((row) => [
+      row.id,
+      unreadableOptions((row.raw as { properties: AnyProp }).properties),
+    ]),
   );
+  const ids = [...unreadable].flatMap(([id, options]) => (options.length ? [id] : []));
+  if (!ids.length) return rows;
+
+  const { properties } = await retrieveTodosDataSource();
+  const isGone = (option: OptionProperty, name: string) =>
+    offeredIn(properties[option])?.includes(name) === false;
+  const stored = await db
+    .select({
+      id: pages.id,
+      status: pages.status,
+      priority: pages.priority,
+      focus: pages.focus,
+      tripStatus: pages.tripStatus,
+    })
+    .from(pages)
+    .where(inArray(pages.id, ids));
+  const storedById = new Map(stored.map((row) => [row.id, row]));
+
+  return rows.map((row) => {
+    const kept = unreadable.get(row.id)!.flatMap((option) => {
+      const field = OPTION_FIELDS[option];
+      const name = storedById.get(row.id)?.[field];
+      return name && isGone(option, name) ? [[field, name]] : [];
+    });
+    return { ...row, ...Object.fromEntries(kept) };
+  });
+}
+
+/** What a to-do page says. The rest of its row is about the sync. */
+const PAGE_CONTENT = {
+  categoryId: pages.categoryId,
+  title: pages.title,
+  status: pages.status,
+  dateStart: pages.dateStart,
+  dateEnd: pages.dateEnd,
+  dateIsDatetime: pages.dateIsDatetime,
+  priority: pages.priority,
+  focus: pages.focus,
+  tripStatus: pages.tripStatus,
+  parentId: pages.parentId,
+  keyNextStep: pages.keyNextStep,
+  nextSteps: pages.nextSteps,
+  notes: pages.notes,
+  archived: pages.archived,
+  ignore: pages.ignore,
+};
+const CATEGORY_CONTENT = { title: categories.title, archived: categories.archived };
+
+/**
+ * `updatedAt` stays put when a page still says the same. Reconcile lets the newer
+ * side of a pair win and open tabs refresh when it moves, so it has to follow
+ * edits, not reads. `lastSyncedAt` is the one that follows reads.
+ *
+ * `readAt` is when the pages were asked for. A row stored after that came from a
+ * webhook that overtook this read, and what it holds is newer.
+ *
+ * Resolves with the ids of the pages that are new, or say something else now. The
+ * others aren't mentioned: there are more of them every week, and what the database
+ * sends back counts (see `notionPageColumns`).
+ */
+async function upsertPages(rows: PageRow[], readAt: Date): Promise<string[]> {
+  const changed: string[] = [];
+  for (const batch of inBatches(await keepRenamedOptions(rows))) {
+    const written = await db
+      .insert(pages)
+      .values(batch)
+      .onConflictDoUpdate({
+        target: pages.id,
+        set: takeIncoming({
+          ...PAGE_CONTENT,
+          raw: pages.raw,
+          updatedAt: pages.updatedAt,
+          lastSyncedAt: pages.lastSyncedAt,
+        }),
+        setWhere: and(incomingDiffers(PAGE_CONTENT), lte(pages.lastSyncedAt, readAt)),
+      })
+      .returning({ id: pages.id });
+    changed.push(...written.map((row) => row.id));
+    if (written.length === batch.length) continue;
+
+    await db
+      .update(pages)
+      .set({ lastSyncedAt: batch[0].lastSyncedAt })
+      .where(
+        and(
+          inArray(
+            pages.id,
+            batch.map((row) => row.id),
+          ),
+          lte(pages.lastSyncedAt, readAt),
+        ),
+      );
+  }
+  return changed;
+}
+
+/** The same for categories, of which there are only ever a few. */
+async function upsertCategories(rows: ReturnType<typeof mapCategoryRow>[], readAt: Date) {
+  if (!rows.length) return;
+  await db
+    .insert(categories)
+    .values(rows)
+    .onConflictDoUpdate({
+      target: categories.id,
+      set: {
+        ...takeIncoming({
+          ...CATEGORY_CONTENT,
+          raw: categories.raw,
+          lastSyncedAt: categories.lastSyncedAt,
+        }),
+        updatedAt: sql`CASE WHEN ${incomingDiffers(CATEGORY_CONTENT)} THEN ${incoming(categories.updatedAt)} ELSE ${categories.updatedAt} END`,
+      },
+      setWhere: lte(categories.lastSyncedAt, readAt),
+    });
+}
+
+/** Notion ids come with and without dashes. */
+const plainId = (id: string) => id.replaceAll("-", "").toLowerCase();
+
+/**
+ * Which of the two databases a page is in, or `null` for one that is somewhere
+ * else. The integration can see such pages too, and Notion reports on them.
+ */
+function databaseOf(page: PageObjectResponse): "todos" | "categories" | null {
+  if (page.parent.type !== "data_source_id") return null;
+  const parent = plainId(page.parent.data_source_id);
+  if (parent === plainId(TODOS_DS)) return "todos";
+  if (parent === plainId(CATEGORIES_DS)) return "categories";
+  return null;
 }
 
 type DataSourceQueryResp = {
@@ -175,6 +391,24 @@ async function queryAll(dataSourceId: string): Promise<DataSourceQueryResp["resu
   return out;
 }
 
+/** Store a page that was read on its own. Returns which database it is in, if any. */
+async function storePage(page: PageObjectResponse, readAt: Date) {
+  const database = databaseOf(page);
+  const read = {
+    id: page.id,
+    archived: page.in_trash || page.archived,
+    properties: page.properties as AnyProp,
+    raw: page,
+  };
+  if (database === "todos") {
+    await upsertPages([mapTodoPageRow(read, new Date())], readAt);
+    await reportUnknownOptions([read]);
+  } else if (database === "categories") {
+    await upsertCategories([mapCategoryRow(read, new Date())], readAt);
+  }
+  return database;
+}
+
 /**
  * Cached rows a full sync did not see are only checked once they have been
  * missing this long, so a page created moments ago and not yet in the query
@@ -185,43 +419,46 @@ const VANISHED_GRACE_MS = 5 * 60 * 1000;
 const VANISHED_CHECKS_PER_SYNC = 10;
 
 /**
- * Record that Notion no longer has these pages: deleted, or no longer shared
- * with the integration. They become archived rows, which is how the app
- * already reads "removed in Notion": hidden from the dashboard, and their
- * Todoist mirrors closed by the next mirror pass.
+ * Record that these pages have left the two databases: deleted, moved elsewhere,
+ * or no longer shared with the integration. They become archived rows, which is
+ * how the app already reads "removed in Notion": hidden from the dashboard, and
+ * their Todoist mirrors closed by the next mirror pass.
  */
 export async function markNotionPagesGone(pageIds: string[]) {
   if (!pageIds.length) return;
   const now = new Date();
-  await db
-    .update(schema.notionPages)
-    .set({ archived: true, updatedAt: now, lastSyncedAt: now })
-    .where(inArray(schema.notionPages.id, pageIds));
+  const archived = { archived: true, updatedAt: now, lastSyncedAt: now };
+  await db.update(pages).set(archived).where(inArray(pages.id, pageIds));
+  await db.update(categories).set(archived).where(inArray(categories.id, pageIds));
 }
+
+type VanishCandidate = { id: string; archived: boolean; lastSyncedAt: Date };
 
 /**
  * Confirm with Notion which unseen cached rows are really gone, and archive
- * those. See `selectVanishedTodoPageIds` for why absence alone is not enough.
- * A page that still exists outside the trash is left as it is; any error other
- * than "not found" proves nothing, so that row waits for the next sync.
+ * those. See `selectVanishedPageIds` for why absence alone is not enough. A page
+ * that is still in one of the two databases is stored again, which sends it to
+ * the back of the queue; any error other than "not found" proves nothing, so that
+ * row waits for the next sync.
  */
-async function archiveVanishedTodoPages(
-  cached: { id: string; archived: boolean; lastSyncedAt: Date }[],
+async function archiveVanishedPages(
+  cached: VanishCandidate[],
   seenIds: Set<string>,
-  syncStartedAt: Date,
-): Promise<number> {
-  const candidates = selectVanishedTodoPageIds({
+  syncedBefore: Date,
+): Promise<string[]> {
+  const candidates = selectVanishedPageIds({
     cached,
     seenIds,
-    syncedBefore: new Date(syncStartedAt.getTime() - VANISHED_GRACE_MS),
+    syncedBefore,
     limit: VANISHED_CHECKS_PER_SYNC,
   });
   const gone: string[] = [];
   for (const pageId of candidates) {
     try {
+      const readAt = new Date();
       const page = await client().pages.retrieve({ page_id: pageId });
-      const trashed = page as { in_trash?: boolean; archived?: boolean };
-      if (trashed.in_trash || trashed.archived) gone.push(pageId);
+      if (!isFullPage(page)) continue;
+      if (page.in_trash || !(await storePage(page, readAt))) gone.push(pageId);
     } catch (e) {
       if (isNotionObjectNotFound(e)) gone.push(pageId);
     }
@@ -230,95 +467,70 @@ async function archiveVanishedTodoPages(
     await markNotionPagesGone(gone);
     await logAudit({ source: "notion-sync", op: "pages_gone", payload: { pageIds: gone } });
   }
-  return gone.length;
+  return gone;
 }
 
-export async function syncNotion() {
+export type SyncNotionResult = {
+  categories: number;
+  todos: number;
+  /** How many pages turned out to have been deleted. */
+  gone: number;
+  /**
+   * The pages that are new, say something else than before, or are gone. Each change
+   * is named once: the next pull finds nothing new about it.
+   */
+  changedPageIds: string[];
+};
+
+export async function syncNotion(): Promise<SyncNotionResult> {
   const syncStartedAt = new Date();
-  const [todos, categories] = await Promise.all([
+  const [todoPages, categoryPages] = await Promise.all([
     queryAll(TODOS_DS),
     queryAll(CATEGORIES_DS),
   ]);
 
   const now = new Date();
-  let gone = 0;
+  await upsertCategories(
+    categoryPages.map((c) => mapCategoryRow({ ...c, raw: c }, now)),
+    syncStartedAt,
+  );
+  const changedPageIds = await upsertPages(
+    todoPages.map((p) => mapTodoPageRow({ ...p, raw: p }, now)),
+    syncStartedAt,
+  );
+  await reportUnknownOptions(todoPages);
 
-  if (categories.length) {
-    await db
-      .insert(schema.notionCategories)
-      .values(
-        categories.map((c) =>
-          mapCategoryRow(
-            { id: c.id, archived: c.archived, properties: c.properties, raw: c },
-            now,
-          ),
-        ),
-      )
-      .onConflictDoUpdate({
-        target: schema.notionCategories.id,
-        set: {
-          title: sql`excluded.title`,
-          archived: sql`excluded.archived`,
-          raw: sql`excluded.raw`,
-          updatedAt: sql`excluded.updated_at`,
-          lastSyncedAt: sql`excluded.last_synced_at`,
-        },
-      });
-  }
-
-  if (todos.length) {
-    const existingPages = await db.select().from(schema.notionPages);
-    const existingPageById = new Map(existingPages.map((p) => [p.id, p]));
-    const pageRows = todos.map((p) =>
-      mapTodoPageRow({ id: p.id, archived: p.archived, properties: p.properties, raw: p }, now),
+  // Housekeeping on top of a sync that already succeeded, so a failure here is
+  // logged rather than failing the sync. An empty answer is more likely a fault
+  // than an empty database, so it is no reason to go looking.
+  let gone: string[] = [];
+  try {
+    const syncedBefore = new Date(syncStartedAt.getTime() - VANISHED_GRACE_MS);
+    const [cachedPages, cachedCategories] = await Promise.all([
+      todoPages.length
+        ? db
+            .select({ id: pages.id, archived: pages.archived, lastSyncedAt: pages.lastSyncedAt })
+            .from(pages)
+            .where(and(eq(pages.archived, false), lt(pages.lastSyncedAt, syncedBefore)))
+        : [],
+      categoryPages.length
+        ? db
+            .select({
+              id: categories.id,
+              archived: categories.archived,
+              lastSyncedAt: categories.lastSyncedAt,
+            })
+            .from(categories)
+            .where(and(eq(categories.archived, false), lt(categories.lastSyncedAt, syncedBefore)))
+        : [],
+    ]);
+    gone = await archiveVanishedPages(
+      [...cachedPages, ...cachedCategories],
+      new Set([...todoPages, ...categoryPages].map((page) => page.id)),
+      syncedBefore,
     );
-    for (const row of pageRows) {
-      const existing = existingPageById.get(row.id);
-      // Unchanged row: keep its updatedAt (lastSyncedAt still advances). Reconcile
-      // tie-breaks conflicts by the newer-side-wins rule, so updatedAt must
-      // approximate when the page last changed, not when it was last polled.
-      if (existing && notionTodoRowsMatch(existing, row)) {
-        row.updatedAt = existing.updatedAt;
-      }
-    }
-    await db
-      .insert(schema.notionPages)
-      .values(pageRows)
-      .onConflictDoUpdate({
-        target: schema.notionPages.id,
-        set: {
-          categoryId: sql`excluded.category_id`,
-          title: sql`excluded.title`,
-          status: sql`excluded.status`,
-          dateStart: sql`excluded.date_start`,
-          dateEnd: sql`excluded.date_end`,
-          dateIsDatetime: sql`excluded.date_is_datetime`,
-          priority: sql`excluded.priority`,
-          focus: sql`excluded.focus`,
-          tripStatus: sql`excluded.trip_status`,
-          parentId: sql`excluded.parent_id`,
-          keyNextStep: sql`excluded.key_next_step`,
-          nextSteps: sql`excluded.next_steps`,
-          notes: sql`excluded.notes`,
-          archived: sql`excluded.archived`,
-          ignore: sql`excluded.ignore`,
-          raw: sql`excluded.raw`,
-          updatedAt: sql`excluded.updated_at`,
-          lastSyncedAt: sql`excluded.last_synced_at`,
-        },
-      });
-
-    // Housekeeping on top of a sync that already succeeded, so a failure here
-    // is logged rather than failing the sync.
-    try {
-      gone = await archiveVanishedTodoPages(
-        existingPages,
-        new Set(todos.map((p) => p.id)),
-        syncStartedAt,
-      );
-    } catch (e) {
-      await logAudit({ source: "notion-sync", op: "pages_gone_error", error: (e as Error).message });
-    }
+  } catch (e) {
+    await logAudit({ source: "notion-sync", op: "pages_gone_error", error: (e as Error).message });
   }
 
   await db
@@ -332,105 +544,55 @@ export async function syncNotion() {
       set: { lastFullSyncAt: now },
     });
 
-  return { categories: categories.length, todos: todos.length, gone };
+  return {
+    categories: categoryPages.length,
+    todos: todoPages.length,
+    gone: gone.length,
+    changedPageIds: [...changedPageIds, ...gone],
+  };
 }
 
-/** Upsert a single page retrieved from the Notion API (todo vs category by presence of `Status`). */
-export async function syncNotionEntitiesByIds(
-  pageIds: string[],
-  hintById?: Map<string, "todo" | "category">,
-) {
-  const now = new Date();
+/**
+ * Whether a failure means that this one page has gone.
+ *
+ * Notion says "not found" about every page once the database is out of the
+ * integration's reach, which moving it elsewhere in Notion can do. The pages are all
+ * still there then, and their Todoist tasks must not be closed. So ask about the
+ * database as well.
+ */
+export async function isPageGone(error: unknown): Promise<boolean> {
+  if (!isNotionObjectNotFound(error)) return false;
+  return retrieveTodosDataSource().then(
+    () => true,
+    () => false,
+  );
+}
+
+/** Read these pages from Notion and store the ones that are tasks or categories. */
+export async function syncNotionEntitiesByIds(pageIds: string[]) {
   let todos = 0;
   let categories = 0;
   const errors: string[] = [];
   const gone: string[] = [];
-  const c = client();
 
   for (const pageId of pageIds) {
     try {
-      const hint = hintById?.get(pageId);
-      const page = await c.pages.retrieve({ page_id: pageId });
-      if (!("properties" in page) || !page.properties) continue;
-      const props = page.properties as AnyProp;
-
-      const isTodo =
-        hint === "todo" ||
-        (hint !== "category" &&
-          Object.prototype.hasOwnProperty.call(props, "Status"));
-
-      if (isTodo) {
-        const row = mapTodoPageRow(
-          {
-            id: page.id,
-            archived: Boolean(page.in_trash || page.archived),
-            properties: props,
-            raw: page,
-          },
-          now,
-        );
-        await db
-          .insert(schema.notionPages)
-          .values(row)
-          .onConflictDoUpdate({
-            target: schema.notionPages.id,
-            set: {
-              categoryId: sql`excluded.category_id`,
-              title: sql`excluded.title`,
-              status: sql`excluded.status`,
-              dateStart: sql`excluded.date_start`,
-              dateEnd: sql`excluded.date_end`,
-              dateIsDatetime: sql`excluded.date_is_datetime`,
-              priority: sql`excluded.priority`,
-              focus: sql`excluded.focus`,
-              tripStatus: sql`excluded.trip_status`,
-              parentId: sql`excluded.parent_id`,
-              keyNextStep: sql`excluded.key_next_step`,
-              nextSteps: sql`excluded.next_steps`,
-              notes: sql`excluded.notes`,
-              archived: sql`excluded.archived`,
-              ignore: sql`excluded.ignore`,
-              raw: sql`excluded.raw`,
-              updatedAt: sql`excluded.updated_at`,
-              lastSyncedAt: sql`excluded.last_synced_at`,
-            },
-          });
-        todos++;
-      } else {
-        const row = mapCategoryRow(
-          {
-            id: page.id,
-            archived: Boolean(page.in_trash || page.archived),
-            properties: props,
-            raw: page,
-          },
-          now,
-        );
-        await db
-          .insert(schema.notionCategories)
-          .values(row)
-          .onConflictDoUpdate({
-            target: schema.notionCategories.id,
-            set: {
-              title: sql`excluded.title`,
-              archived: sql`excluded.archived`,
-              raw: sql`excluded.raw`,
-              updatedAt: sql`excluded.updated_at`,
-              lastSyncedAt: sql`excluded.last_synced_at`,
-            },
-          });
-        categories++;
-      }
+      const readAt = new Date();
+      const page = await client().pages.retrieve({ page_id: pageId });
+      if (!isFullPage(page)) continue;
+      const database = await storePage(page, readAt);
+      if (database === "todos") todos++;
+      if (database === "categories") categories++;
     } catch (e) {
-      // Deleted (or unshared) pages answer "not found". Archive their rows so
-      // the cache stops treating them as live; webhook callers then close the
-      // Todoist mirror like for any removed page.
-      if (isNotionObjectNotFound(e)) gone.push(pageId);
+      // Archive the row, so that the cache stops treating it as live. Webhook callers
+      // then close the Todoist mirror, as for any removed page.
+      if (await isPageGone(e)) gone.push(pageId);
       errors.push(`${pageId}: ${(e as Error).message}`);
     }
   }
   await markNotionPagesGone(gone);
 
+  const now = new Date();
   await db
     .insert(schema.syncState)
     .values({ source: "notion", lastIncrementalAt: now })
@@ -463,17 +625,18 @@ export async function updateNotionFocus(pageId: string, focus: "Yes" | "No") {
   });
 }
 
+/**
+ * Writing `Date` replaces the whole property, so a page that holds a range loses
+ * its end unless `dateEnd` says where that goes (see `rangeEndAfterMove`).
+ */
 export async function updateNotionTaskDate(
   pageId: string,
-  date: { dueDate: string; dueTime?: string | null } | null,
+  date: { dueDate: string; dueTime?: string | null; dateEnd?: Date | null } | null,
 ) {
   let dateProp: { start: string; end?: string } | null = null;
   if (date) {
-    const parsed = date.dueTime
-      ? parseDateTimeLocal(date.dueDate, date.dueTime)
-      : parseDateOnlyInput(date.dueDate);
-    if (!parsed || Number.isNaN(parsed.getTime())) throw new Error("Invalid date");
-    dateProp = formatNotionDateProp(parsed, Boolean(date.dueTime));
+    const parsed = parseDueInput(date.dueDate, date.dueTime);
+    dateProp = formatNotionDateProp(parsed, Boolean(date.dueTime), date.dateEnd);
   }
 
   await client().pages.update({
@@ -519,10 +682,12 @@ export async function trashNotionPage(pageId: string) {
 export type NotionTodoFieldUpdate = {
   title?: string;
   status?: NotionPage["status"];
-  /** Pass `null` to clear the date. */
-  date?: { value: Date; isDatetime: boolean } | null;
+  /** Pass `null` to clear the date. Leaving `end` out ends a range, like in `updateNotionTaskDate`. */
+  date?: { value: Date; isDatetime: boolean; end?: Date | null } | null;
   /** Pass `null` to clear the priority select. */
   priority?: NotionPage["priority"] | null;
+  /** The description. Pass "" to clear it. */
+  notes?: string;
   /** The project's one-line status / next action. Pass `null` or "" to clear. */
   keyNextStep?: string | null;
 };
@@ -548,17 +713,17 @@ export async function updateNotionTodoFields(
   }
   if (fields.date !== undefined) {
     properties.Date = {
-      date: fields.date ? formatNotionDateProp(fields.date.value, fields.date.isDatetime) : null,
+      date: fields.date
+        ? formatNotionDateProp(fields.date.value, fields.date.isDatetime, fields.date.end)
+        : null,
     };
   }
   if (fields.priority !== undefined) {
     properties.Priority = fields.priority ? { select: { name: fields.priority } } : { select: null };
   }
+  if (fields.notes !== undefined) properties.Notes = formatRichTextProp(fields.notes);
   if (fields.keyNextStep !== undefined) {
-    const text = fields.keyNextStep?.trim() ?? "";
-    properties["Key Next Step"] = {
-      rich_text: text ? [{ type: "text" as const, text: { content: text } }] : [],
-    };
+    properties["Key Next Step"] = formatRichTextProp(fields.keyNextStep);
   }
 
   if (Object.keys(properties).length === 0) return;
@@ -606,7 +771,7 @@ export async function createNotionProject(input: {
   }
 
   const pageId = await createTodosPage(properties);
-  await syncNotionEntitiesByIds([pageId], new Map([[pageId, "todo"]]));
+  await syncNotionEntitiesByIds([pageId]);
   return { pageId };
 }
 
@@ -637,34 +802,43 @@ function parseDateOnlyInput(input: string): Date {
   return parseDateOnlyLocalStrict(input);
 }
 
+function parseDueInput(dueDate: string, dueTime?: string | null): Date {
+  const parsed = dueTime ? parseDateTimeLocal(dueDate, dueTime) : parseDateOnlyInput(dueDate);
+  if (!parsed || Number.isNaN(parsed.getTime())) throw new Error("Invalid date");
+  return parsed;
+}
+
 type DataSourceObjectResponse = {
   properties: Record<string, { type?: string; [k: string]: unknown }>;
 };
+
+async function retrieveTodosDataSource(): Promise<DataSourceObjectResponse> {
+  if (!TODOS_DS) throw new Error("NOTION_TODOS_DATA_SOURCE_ID missing");
+  const c = client() as unknown as {
+    dataSources: { retrieve: (args: { data_source_id: string }) => Promise<DataSourceObjectResponse> };
+  };
+  return c.dataSources.retrieve({ data_source_id: TODOS_DS });
+}
 
 function formatNotionDateProp(
   d: Date,
   isDatetime: boolean,
   end?: Date | null,
 ): { start: string; end?: string } {
-  if (isDatetime) return { start: d.toISOString() };
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  const start = `${y}-${m}-${day}`;
-  if (end != null) {
-    const ey = end.getFullYear();
-    const em = String(end.getMonth() + 1).padStart(2, "0");
-    const eday = String(end.getDate()).padStart(2, "0");
-    return { start, end: `${ey}-${em}-${eday}` };
-  }
-  return { start };
+  // Notion wants both ends of a range in the same shape: two days or two times.
+  const format = (value: Date) => (isDatetime ? value.toISOString() : formatDateOnlyLocal(value));
+  return end ? { start: format(d), end: format(end) } : { start: format(d) };
 }
 
-function formatRichTextProp(text: string | null): { rich_text: { type: "text"; text: { content: string } }[] } {
-  const content = text?.trim() ?? "";
-  return {
-    rich_text: content ? [{ type: "text", text: { content } }] : [],
-  };
+/**
+ * Notion takes at most 2,000 characters per piece of text and refuses the whole page
+ * otherwise. A Todoist description can be eight times that, so cut long ones up.
+ * Notion shows the pieces as one text.
+ */
+function formatRichTextProp(text: string | null) {
+  // By whole characters (`u`), since half an emoji is not text. One can count as two.
+  const pieces = (text?.trim() ?? "").match(/[\s\S]{1,1000}/gu) ?? [];
+  return { rich_text: pieces.map((content) => ({ type: "text" as const, text: { content } })) };
 }
 
 /**
@@ -680,11 +854,7 @@ let _todosTitleKey: string | null = null;
  */
 export async function getTodosTitlePropertyName(): Promise<string> {
   if (_todosTitleKey) return _todosTitleKey;
-  if (!TODOS_DS) throw new Error("NOTION_TODOS_DATA_SOURCE_ID missing");
-  const c = client() as unknown as {
-    dataSources: { retrieve: (args: { data_source_id: string }) => Promise<DataSourceObjectResponse> };
-  };
-  const ds = await c.dataSources.retrieve({ data_source_id: TODOS_DS });
+  const ds = await retrieveTodosDataSource();
   for (const [key, cfg] of Object.entries(ds.properties ?? {})) {
     if (cfg && typeof cfg === "object" && "type" in cfg && cfg.type === "title") {
       _todosTitleKey = key;
@@ -708,71 +878,6 @@ export type CreateTodoFromTodoistMirrorInput = {
   >;
 };
 
-export async function createNotionProjectSubtask(input: {
-  notionParentPageId: string;
-  title: string;
-  dueDate: string | null;
-  description?: string | null;
-  priority?: NotionPage["priority"] | null;
-}): Promise<{ pageId: string }> {
-  if (!process.env.NOTION_TOKEN) throw new Error("NOTION_TOKEN missing");
-  if (!TODOS_DS) throw new Error("NOTION_TODOS_DATA_SOURCE_ID missing");
-  const title = input.title.trim();
-  if (!title) throw new Error("Task title is required");
-
-  const titleKey = await getTodosTitlePropertyName();
-  const properties: Record<string, unknown> = {
-    [titleKey]: {
-      title: [{ type: "text" as const, text: { content: title } }],
-    },
-    Status: { status: { name: "Not started" } },
-    "Parent task": { relation: [{ id: input.notionParentPageId }] },
-  };
-
-  if (input.dueDate) {
-    const due = parseDateOnlyInput(input.dueDate);
-    properties.Date = { date: formatNotionDateProp(due, false) };
-  }
-  if (input.description?.trim()) {
-    properties.Notes = formatRichTextProp(input.description);
-  }
-  if (input.priority) {
-    properties.Priority = { select: { name: input.priority } };
-  }
-
-  const pageId = await createTodosPage(properties);
-  await syncNotionEntitiesByIds([pageId], new Map([[pageId, "todo"]]));
-  return { pageId };
-}
-
-export async function updateNotionProjectSubtask(input: {
-  notionPageId: string;
-  title: string;
-  dueDate: string | null;
-  description?: string | null;
-}) {
-  if (!process.env.NOTION_TOKEN) throw new Error("NOTION_TOKEN missing");
-  const title = input.title.trim();
-  if (!title) throw new Error("Task title is required");
-
-  const titleKey = await getTodosTitlePropertyName();
-  const properties: Record<string, unknown> = {
-    [titleKey]: {
-      title: [{ type: "text" as const, text: { content: title } }],
-    },
-    Date: input.dueDate
-      ? { date: formatNotionDateProp(parseDateOnlyInput(input.dueDate), false) }
-      : { date: null },
-    Notes: formatRichTextProp(input.description ?? null),
-  };
-
-  await client().pages.update({
-    page_id: input.notionPageId,
-    properties: properties as never,
-  });
-  await syncNotionEntitiesByIds([input.notionPageId], new Map([[input.notionPageId, "todo"]]));
-}
-
 export async function updateNotionTaskParent(
   notionPageId: string,
   parentPageId: string,
@@ -782,7 +887,7 @@ export async function updateNotionTaskParent(
   if (!parentPageId) throw new Error("Missing parent page");
 
   const [parentPage] = await db
-    .select()
+    .select(notionPageColumns)
     .from(schema.notionPages)
     .where(eq(schema.notionPages.id, parentPageId));
   if (!parentPage) throw new Error("Parent Notion page not found");
@@ -799,7 +904,7 @@ export async function updateNotionTaskParent(
       "Parent task": { relation: [{ id: parentPageId }] },
     } as never,
   });
-  await syncNotionEntitiesByIds([notionPageId], new Map([[notionPageId, "todo"]]));
+  await syncNotionEntitiesByIds([notionPageId]);
 }
 
 /**
@@ -822,7 +927,7 @@ export async function createNotionTopLevelTodo(title: string): Promise<{ pageId:
     [titleKey]: { title: [{ type: "text" as const, text: { content: name } }] },
     Status: { status: { name: "Not started" } },
   });
-  await syncNotionEntitiesByIds([pageId], new Map([[pageId, "todo"]]));
+  await syncNotionEntitiesByIds([pageId]);
   return { pageId };
 }
 
@@ -885,6 +990,6 @@ export async function createTodoPageFromTodoistMirror(
   }
 
   const pageId = await createTodosPage(properties);
-  await syncNotionEntitiesByIds([pageId], new Map([[pageId, "todo"]]));
+  await syncNotionEntitiesByIds([pageId]);
   return { pageId };
 }

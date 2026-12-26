@@ -1,13 +1,7 @@
 "use client";
 
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useMemo,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { createContext, useContext, useMemo, type ReactNode } from "react";
+import { usePersistedState, wordCodec } from "./use-persisted-state";
 
 const STORAGE_KEY = "dashboard-active-view";
 
@@ -22,49 +16,7 @@ export const VIEWS = [
 
 export type ViewId = (typeof VIEWS)[number]["id"];
 
-const DEFAULT_VIEW: ViewId = "dashboard";
-
-function isViewId(value: unknown): value is ViewId {
-  return typeof value === "string" && VIEWS.some((v) => v.id === value);
-}
-
-const localListeners = new Set<() => void>();
-
-function subscribe(callback: () => void) {
-  localListeners.add(callback);
-  const onStorage = (e: StorageEvent) => {
-    if (e.key === STORAGE_KEY) callback();
-  };
-  window.addEventListener("storage", onStorage);
-  return () => {
-    localListeners.delete(callback);
-    window.removeEventListener("storage", onStorage);
-  };
-}
-
-function getSnapshot(): ViewId {
-  try {
-    const stored = window.localStorage.getItem(STORAGE_KEY);
-    if (isViewId(stored)) return stored;
-  } catch {
-    // ignore storage failures
-  }
-  return DEFAULT_VIEW;
-}
-
-function getServerSnapshot(): ViewId {
-  return DEFAULT_VIEW;
-}
-
-function writeView(view: ViewId) {
-  try {
-    window.localStorage.setItem(STORAGE_KEY, view);
-  } catch {
-    // ignore storage failures
-  }
-  // Notify in-tab subscribers (the storage event only fires cross-tab).
-  localListeners.forEach((l) => l());
-}
+const viewCodec = wordCodec<ViewId>(VIEWS.map((v) => v.id));
 
 type DashboardViewContextValue = {
   activeView: ViewId;
@@ -74,8 +26,11 @@ type DashboardViewContextValue = {
 const DashboardViewContext = createContext<DashboardViewContextValue | null>(null);
 
 export function DashboardViewProvider({ children }: { children: ReactNode }) {
-  const activeView = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
-  const setActiveView = useCallback((view: ViewId) => writeView(view), []);
+  const [activeView, setActiveView] = usePersistedState<ViewId>(
+    STORAGE_KEY,
+    "dashboard",
+    viewCodec,
+  );
   const value = useMemo(() => ({ activeView, setActiveView }), [activeView, setActiveView]);
 
   return (

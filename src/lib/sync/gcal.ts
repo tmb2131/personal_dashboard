@@ -1,7 +1,9 @@
 import { google, type calendar_v3 } from "googleapis";
-import { and, eq, gte, lte, notInArray, sql } from "drizzle-orm";
+import { and, eq, gt, lt, notInArray, sql } from "drizzle-orm";
 import crypto from "node:crypto";
 import { db, schema } from "@/lib/db";
+import { incoming, incomingDiffers, takeIncoming } from "@/lib/db/upsert";
+import { DEFAULT_CALENDAR_IDS, knownCalendar } from "@/lib/calendars";
 import { parseDateOnlyLocal } from "@/lib/date-utils";
 import { logAudit } from "@/lib/sync/audit";
 
@@ -9,16 +11,6 @@ export type AccessTokenSource = () => Promise<string | undefined>;
 const WATCH_RENEW_MARGIN_MS = 48 * 60 * 60 * 1000;
 const WATCH_ENSURE_LEASE_MS = 30 * 1000;
 let watchEnsureLeaseUntil = 0;
-
-/**
- * Used when GCAL_CALENDAR_IDS is unset. Without this the list resolved empty,
- * and an empty list made every sync a silent no-op that still reported success
- * — the calendar went 77 days stale with nothing surfaced in the UI.
- */
-export const DEFAULT_CALENDAR_IDS = [
-  "thomas.brosens@gmail.com",
-  "sriya.sundaresan@gmail.com",
-];
 
 export function calendarIds(): string[] {
   const configured = (process.env.GCAL_CALENDAR_IDS ?? "")
@@ -45,16 +37,6 @@ export function gcalSyncSourceKey(calendarId: string) {
   return `gcal:${calendarId}`;
 }
 
-function calendarClientFromAccessToken(accessToken: string): calendar_v3.Calendar {
-  const auth = new google.auth.OAuth2();
-  auth.setCredentials({ access_token: accessToken });
-  return google.calendar({ version: "v3", auth });
-}
-
-export function getCalendarClientFromAccessToken(accessToken: string): calendar_v3.Calendar {
-  return calendarClientFromAccessToken(accessToken);
-}
-
 /** OAuth2 client using long-lived refresh token (cron + watch without user session). */
 export function getOAuth2WithRefreshToken() {
   const clientId = process.env.GOOGLE_CLIENT_ID;
@@ -73,18 +55,36 @@ export async function getCalendarClientFromRefresh(): Promise<calendar_v3.Calend
 }
 
 /**
- * Google's wording for a revoked or expired refresh token is just
- * "invalid_grant", which tells the reader nothing about what to do. Reconnecting
- * the account is a manual step, so say that rather than surfacing the raw code.
+ * The server's own refresh token first. The access token in the session is
+ * stored once, at sign-in, and never renewed, so it is dead for most of the
+ * 30-day session. It only helps where no refresh token is configured.
+ */
+async function getCalendarClient(getAccessToken: AccessTokenSource): Promise<calendar_v3.Calendar> {
+  const own = await getCalendarClientFromRefresh();
+  if (own) return own;
+  const accessToken = await getAccessToken();
+  if (!accessToken) throw new Error("No Google Calendar credentials configured");
+  const auth = new google.auth.OAuth2();
+  auth.setCredentials({ access_token: accessToken });
+  return google.calendar({ version: "v3", auth });
+}
+
+/**
+ * Google's wording for a revoked or expired token is just "invalid_grant", which
+ * tells the reader nothing about what to do. Reconnecting is a manual step, and a
+ * different one depending on whose token the server uses, so say which.
  */
 export function describeGcalError(err: unknown): string {
   const message = (err as Error)?.message ?? String(err);
+  const reconnect = process.env.GOOGLE_REFRESH_TOKEN
+    ? "the server needs a new GOOGLE_REFRESH_TOKEN (see the README)"
+    : "sign out and back in to reconnect Calendar";
   if (isRefreshCredentialError(err)) {
-    return `Google access was revoked (${message}) — sign out and back in to reconnect Calendar`;
+    return `Google access was revoked (${message}) — ${reconnect}`;
   }
-  const code = (err as { code?: number }).code;
-  if (code === 403) {
-    return `Calendar permission missing (${message}) — re-grant calendar access when signing in`;
+  // Google also answers 403 when it is asked too often, which passes by itself.
+  if ((err as { code?: number }).code === 403 && !/rate ?limit|quota/i.test(message)) {
+    return `Calendar permission missing (${message}) — ${reconnect}`;
   }
   return message;
 }
@@ -113,10 +113,6 @@ function windowRange(now: Date) {
   return { timeMin, timeMax };
 }
 
-function parseAllDayDateLocal(value: string): Date | null {
-  return parseDateOnlyLocal(value);
-}
-
 function eventToRow(
   calendarId: string,
   e: calendar_v3.Schema$Event,
@@ -143,12 +139,12 @@ function eventToRow(
   const start = e.start?.dateTime
     ? new Date(e.start.dateTime)
     : e.start?.date
-      ? parseAllDayDateLocal(e.start.date)
+      ? parseDateOnlyLocal(e.start.date)
       : null;
   const end = e.end?.dateTime
     ? new Date(e.end.dateTime)
     : e.end?.date
-      ? parseAllDayDateLocal(e.end.date)
+      ? parseDateOnlyLocal(e.end.date)
       : null;
   return {
     id: `${calendarId}::${e.id}`,
@@ -167,61 +163,83 @@ function eventToRow(
   };
 }
 
-async function upsertEventRows(
-  rows: NonNullable<ReturnType<typeof eventToRow>>[],
-) {
-  if (!rows.length) return;
-  await db
-    .insert(schema.gcalEvents)
+const events = schema.gcalEvents;
+
+const EVENT_COLUMNS = {
+  summary: events.summary,
+  location: events.location,
+  start: events.start,
+  end: events.end,
+  allDay: events.allDay,
+  attendees: events.attendees,
+  status: events.status,
+  htmlLink: events.htmlLink,
+};
+
+/** Store events, and say how many of them are new or different. */
+async function upsertEvents(rows: NonNullable<ReturnType<typeof eventToRow>>[]): Promise<number> {
+  if (!rows.length) return 0;
+  const written = await db
+    .insert(events)
     .values(rows)
     .onConflictDoUpdate({
-      target: schema.gcalEvents.id,
-      set: {
-        summary: sql`excluded.summary`,
-        location: sql`excluded.location`,
-        start: sql`excluded.start`,
-        end: sql`excluded.end`,
-        allDay: sql`excluded.all_day`,
-        attendees: sql`excluded.attendees`,
-        status: sql`excluded.status`,
-        htmlLink: sql`excluded.html_link`,
-        raw: sql`excluded.raw`,
-        updatedAt: sql`excluded.updated_at`,
-      },
-    });
-}
-
-async function persistNextSyncToken(sourceKey: string, nextSyncToken: string | null | undefined) {
-  if (!nextSyncToken) return;
-  const now = new Date();
-  await db
-    .insert(schema.syncState)
-    .values({
-      source: sourceKey,
-      cursor: nextSyncToken,
-      lastIncrementalAt: now,
+      target: events.id,
+      set: takeIncoming({ ...EVENT_COLUMNS, raw: events.raw, updatedAt: events.updatedAt }),
+      // An event gets a new etag with every change, also to what has no column
+      // here, such as the link to the call.
+      setWhere: sql`(${incomingDiffers(EVENT_COLUMNS)}
+        OR ${events.raw}->>'etag' IS DISTINCT FROM ${incoming(events.raw)}->>'etag')`,
     })
-    .onConflictDoUpdate({
-      target: schema.syncState.source,
-      set: { cursor: nextSyncToken, lastIncrementalAt: now },
-    });
+    .returning({ id: events.id });
+  return written.length;
 }
 
-/** Full window sync + capture `nextSyncToken` for incremental updates. */
-async function syncCalendarWindow(
+export type CalendarSync = {
+  events: number;
+  changed: number;
+  removed: number;
+};
+
+/**
+ * Bring the stored events of one calendar in line with Google, from today to two
+ * weeks ahead.
+ *
+ * Google can also answer with only what changed since last time. It doesn't do so
+ * for a range of dates, though, and without one the range would never move along.
+ * Asking for all of it costs one request, and only what differs is written.
+ */
+export async function syncCalendar(
+  cal: calendar_v3.Calendar,
+  calendarId: string,
+  now = new Date(),
+): Promise<CalendarSync> {
+  try {
+    return await syncWindow(cal, calendarId, now);
+  } catch (e) {
+    // Without this, a revoked token failed here every 30s for 78 days and left
+    // nothing in audit_log to find.
+    await logAudit({
+      source: "gcal",
+      op: isRefreshCredentialError(e) ? "window_auth_error" : "window_sync_error",
+      payload: { calendarId },
+      error: (e as Error).message,
+    });
+    throw e;
+  }
+}
+
+async function syncWindow(
   cal: calendar_v3.Calendar,
   calendarId: string,
   now: Date,
-) {
+): Promise<CalendarSync> {
   const { timeMin, timeMax } = windowRange(now);
-  const sourceKey = gcalSyncSourceKey(calendarId);
+  const listed: string[] = [];
+  let changed = 0;
   let pageToken: string | undefined;
-  let total = 0;
-  let lastNextSyncToken: string | null | undefined;
-  const seenEventIds = new Set<string>();
 
   do {
-    const resp = await cal.events.list({
+    const { data } = await cal.events.list({
       calendarId,
       timeMin: timeMin.toISOString(),
       timeMax: timeMax.toISOString(),
@@ -230,229 +248,69 @@ async function syncCalendarWindow(
       maxResults: 250,
       pageToken,
     });
-    if (resp.data.items?.length) {
-      for (const e of resp.data.items) {
-        if (e.id) seenEventIds.add(e.id);
-      }
-      const rows = resp.data.items
-        .map((e) => eventToRow(calendarId, e, now))
-        .filter((r): r is NonNullable<typeof r> => Boolean(r));
-      await upsertEventRows(rows);
-      total += rows.length;
-    }
-    lastNextSyncToken = resp.data.nextSyncToken;
-    pageToken = resp.data.nextPageToken ?? undefined;
+    const rows = (data.items ?? [])
+      .map((e) => eventToRow(calendarId, e, now))
+      .filter((row) => row !== null);
+    changed += await upsertEvents(rows);
+    listed.push(...rows.map((row) => row.id));
+    pageToken = data.nextPageToken ?? undefined;
   } while (pageToken);
 
-  // Window sync is authoritative for the queried date range:
-  // remove local rows that no longer exist remotely.
-  const windowFilter = and(
-    eq(schema.gcalEvents.calendarId, calendarId),
-    gte(schema.gcalEvents.start, timeMin),
-    lte(schema.gcalEvents.start, timeMax),
-  );
-  if (seenEventIds.size === 0) {
-    await db.delete(schema.gcalEvents).where(windowFilter);
-  } else {
-    await db
-      .delete(schema.gcalEvents)
-      .where(and(windowFilter, notInArray(schema.gcalEvents.eventId, [...seenEventIds])));
-  }
-
-  if (lastNextSyncToken) await persistNextSyncToken(sourceKey, lastNextSyncToken);
+  // Google lists whatever overlaps the window, so anything else that is stored
+  // for it was deleted or moved away.
+  const removed = await db
+    .delete(events)
+    .where(
+      and(
+        eq(events.calendarId, calendarId),
+        lt(events.start, timeMax),
+        gt(sql`coalesce(${events.end}, ${events.start})`, timeMin),
+        notInArray(events.id, listed),
+      ),
+    )
+    .returning({ id: events.id });
 
   await db
     .insert(schema.syncState)
-    .values({
-      source: sourceKey,
-      lastFullSyncAt: now,
-    })
-    .onConflictDoUpdate({
-      target: schema.syncState.source,
-      set: { lastFullSyncAt: now },
-    });
+    .values({ source: gcalSyncSourceKey(calendarId), lastFullSyncAt: now })
+    .onConflictDoUpdate({ target: schema.syncState.source, set: { lastFullSyncAt: now } });
 
-  return total;
+  return { events: listed.length, changed, removed: removed.length };
 }
 
-function isSyncTokenGone(err: unknown) {
-  const e = err as { code?: number; errors?: { reason?: string }[] };
-  return e?.code === 410 || e?.errors?.some((x) => x.reason === "syncTokenInvalid" || x.reason === "required");
-}
+export type GcalSyncResult = {
+  ok: boolean;
+  error?: string;
+  calendars: number;
+  events: number;
+  /** Whether anything on the dashboard may look different now. */
+  changed: boolean;
+};
 
-async function deleteEventRow(calendarId: string, eventId: string) {
-  const id = `${calendarId}::${eventId}`;
-  await db.delete(schema.gcalEvents).where(eq(schema.gcalEvents.id, id));
-}
-
-/** How long a calendar may go on incremental syncs alone before the rolling
- *  window is re-pulled. */
-export const WINDOW_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
-
-/**
- * Whether the 14-day window needs re-pulling rather than another incremental.
- *
- * Incremental sync sends a syncToken with no time bounds, so it only returns
- * events that *changed* since the token was minted. On its own it never
- * advances the rolling window and never re-runs the authoritative prune, so
- * events inside the window that predate the token and have not been edited are
- * never fetched — which is how the panel ended up empty while sync "succeeded".
- */
-export function shouldRefreshWindow(lastFullSyncAt: Date | null, now: Date): boolean {
-  if (!lastFullSyncAt) return true;
-  return now.getTime() - lastFullSyncAt.getTime() >= WINDOW_REFRESH_INTERVAL_MS;
-}
-
-/**
- * Incremental sync using stored sync token; falls back to window sync on 410.
- */
-export async function syncGcalIncrementalForCalendar(
-  cal: calendar_v3.Calendar,
-  calendarId: string,
-  now = new Date(),
-) {
-  const sourceKey = gcalSyncSourceKey(calendarId);
-  const [row] = await db
-    .select()
-    .from(schema.syncState)
-    .where(eq(schema.syncState.source, sourceKey));
-  const syncToken = row?.cursor;
-
-  if (!syncToken || shouldRefreshWindow(row?.lastFullSyncAt ?? null, now)) {
-    try {
-      const n = await syncCalendarWindow(cal, calendarId, now);
-      return { mode: "full" as const, upserted: n, deleted: 0 };
-    } catch (e) {
-      // This branch previously threw without logging. Since a sync token is
-      // never issued for this window query, it is the *only* branch that runs —
-      // so a revoked refresh token failed here every 30s for 78 days and left
-      // nothing in audit_log to find.
-      await logAudit({
-        source: "gcal",
-        op: isRefreshCredentialError(e) ? "window_auth_error" : "window_sync_error",
-        payload: { calendarId },
-        error: (e as Error).message,
-      });
-      throw e;
-    }
-  }
-
-  try {
-    let pageToken: string | undefined;
-    let upserted = 0;
-    let deleted = 0;
-    let lastToken: string | null | undefined;
-    let first = true;
-    do {
-      const resp = await cal.events.list({
-        calendarId,
-        ...(first ? { syncToken } : {}),
-        singleEvents: true,
-        maxResults: 250,
-        pageToken,
-      });
-      first = false;
-      const items = resp.data.items ?? [];
-      for (const e of items) {
-        if (!e.id) continue;
-        if (e.status === "cancelled") {
-          await deleteEventRow(calendarId, e.id);
-          deleted++;
-        } else {
-          const r = eventToRow(calendarId, e, now);
-          if (r) {
-            await upsertEventRows([r]);
-            upserted++;
-          }
-        }
-      }
-      lastToken = resp.data.nextSyncToken;
-      pageToken = resp.data.nextPageToken ?? undefined;
-    } while (pageToken);
-
-    if (lastToken) await persistNextSyncToken(sourceKey, lastToken);
-
-    await db
-      .insert(schema.syncState)
-      .values({ source: sourceKey, lastIncrementalAt: now })
-      .onConflictDoUpdate({
-        target: schema.syncState.source,
-        set: { lastIncrementalAt: now },
-      });
-
-    return { mode: "incremental" as const, upserted, deleted };
-  } catch (e) {
-    if (isRefreshCredentialError(e)) {
-      await logAudit({
-        source: "gcal",
-        op: "incremental_auth_error",
-        payload: { calendarId },
-        error: (e as Error).message,
-      });
-      throw e;
-    }
-    if (!isSyncTokenGone(e)) throw e;
-    await db
-      .update(schema.syncState)
-      .set({ cursor: null })
-      .where(eq(schema.syncState.source, sourceKey));
-    const n = await syncCalendarWindow(cal, calendarId, now);
-    await logAudit({
-      source: "gcal",
-      op: "sync_token_reset",
-      payload: { calendarId },
-    });
-    return { mode: "full_after_410" as const, upserted: n, deleted: 0 };
-  }
-}
-
-export async function syncGcalIncrementalAll(
-  cal: calendar_v3.Calendar,
-  now = new Date(),
-) {
+/** Sync every calendar. One that fails doesn't keep the others from arriving. */
+export async function syncGcal(getAccessToken: AccessTokenSource): Promise<GcalSyncResult> {
   const calendars = calendarIds();
   assertCalendarsConfigured(calendars);
-  const results = await Promise.all(
-    calendars.map(async (calendarId) => ({
-      calendarId,
-      ...(await syncGcalIncrementalForCalendar(cal, calendarId, now)),
-    })),
-  );
-  // Deletions count as change too, otherwise a sync that only removes events
-  // reports changed:false and the open tab never refreshes them away.
-  const changedCalendars = results
-    .filter((r) => r.upserted > 0 || r.deleted > 0)
-    .map((r) => r.calendarId);
-  return {
-    calendars: calendars.length,
-    changed: changedCalendars.length > 0,
-    changedCalendars,
-    results,
-  };
-}
-
-export async function syncGcal(getAccessToken: AccessTokenSource) {
-  const calendars = calendarIds();
-  assertCalendarsConfigured(calendars);
-
-  // Prefer the long-lived server refresh token: the session access token is
-  // captured once at sign-in and never refreshed, so it is dead for most of the
-  // 30-day session. Fall back to it only when no refresh token is configured.
-  const cal =
-    (await getCalendarClientFromRefresh()) ??
-    (await (async () => {
-      const accessToken = await getAccessToken();
-      if (!accessToken) throw new Error("No Google access token available");
-      return calendarClientFromAccessToken(accessToken);
-    })());
+  const cal = await getCalendarClient(getAccessToken);
 
   const now = new Date();
-  let total = 0;
-  for (const calendarId of calendars) {
-    total += await syncCalendarWindow(cal, calendarId, now);
-  }
+  const results = await Promise.allSettled(calendars.map((id) => syncCalendar(cal, id, now)));
+  const synced = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  const failures = results.flatMap((r, i) =>
+    r.status === "rejected" ? [{ calendarId: calendars[i], error: describeGcalError(r.reason) }] : [],
+  );
 
-  return { events: total, calendars: calendars.length };
+  // When all of them fail, the cause is not in any one calendar.
+  const describe = ({ calendarId, error }: (typeof failures)[number]) =>
+    synced.length ? `${knownCalendar(calendarId)?.name ?? calendarId}: ${error}` : error;
+
+  return {
+    ok: failures.length === 0,
+    ...(failures.length ? { error: describe(failures[0]) } : {}),
+    calendars: calendars.length,
+    events: synced.reduce((sum, r) => sum + r.events, 0),
+    changed: synced.some((r) => r.changed > 0 || r.removed > 0),
+  };
 }
 
 /** Register push notifications for one calendar (watch channel). */
@@ -506,10 +364,6 @@ export async function stopGcalWatch(cal: calendar_v3.Calendar, channelId: string
   await cal.channels.stop({
     requestBody: { id: channelId, resourceId },
   });
-}
-
-export async function renewGcalWatchesIfNeeded() {
-  return ensureGcalWatchesHealthy();
 }
 
 export async function ensureGcalWatchesHealthy() {

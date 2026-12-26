@@ -39,12 +39,12 @@ export type AdoptionPairing = {
  * A one-to-one title match is the case where "these are the same task" is not a
  * guess: exactly one open Notion row and exactly one open Todoist row carry
  * that title, and nothing else in either app is competing for it. Adopting the
- * pair writes the `task_links` row the mirror was always missing, and the drift
- * pass that runs next settles whose fields win.
+ * pair writes the `task_links` row the mirror was always missing, and merges
+ * what the two sides know.
  *
  * Anything else — two Notion rows called "Book flights", or one Notion row and
- * three Todoist ones — stays ambiguous and is reported. `link-backfill.ts` is
- * where a human resolves those, and this pass is not entitled to pick for them.
+ * three Todoist ones — stays ambiguous and is reported. Only the user can say which
+ * is which, by giving one of them another title.
  *
  * Callers pass rows they have already filtered to open and unlinked; the
  * pairing itself has no opinion about status.

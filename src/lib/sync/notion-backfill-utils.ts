@@ -16,8 +16,8 @@ import type { MirrorSelection } from "@/lib/sync/mirror-backfill-utils";
 export type NotionMirrorCandidate = Omit<TodoistTask, "raw">;
 
 /**
- * Open Todoist tasks with no Notion counterpart, minus the ones a Notion page
- * may already cover.
+ * Of the open tasks with no Notion counterpart (`unlinkedTodoistTasks`), the ones to
+ * make a page for: not those a Notion page may already cover.
  *
  * `excludedProjectIds` is how habits stay out: see `collectRecurringProjectIds`.
  *
@@ -33,7 +33,6 @@ export type NotionMirrorCandidate = Omit<TodoistTask, "raw">;
  */
 export function selectNotionMirrorCandidates<T extends NotionMirrorCandidate>(args: {
   tasks: T[];
-  linkedTodoistTaskIds: Set<string>;
   /** Projects whose tasks are never mirrored (Recurring and its children). */
   excludedProjectIds: Set<string>;
   /** Normalized titles of open Notion to-dos that no `task_links` row claims. */
@@ -41,10 +40,7 @@ export function selectNotionMirrorCandidates<T extends NotionMirrorCandidate>(ar
   limit: number;
 }): MirrorSelection<T> {
   const eligible = args.tasks.filter(
-    (t) =>
-      !t.checked &&
-      !args.linkedTodoistTaskIds.has(t.id) &&
-      !(t.projectId != null && args.excludedProjectIds.has(t.projectId)),
+    (t) => !(t.projectId != null && args.excludedProjectIds.has(t.projectId)),
   );
 
   const titleMatched: T[] = [];

@@ -17,7 +17,6 @@ import { normalizeTitleForMatch, type NotionPage } from "@/lib/sync/mappings";
 
 /** A `task_links` row as the pass reads it. */
 export type RefileLink = {
-  id: string;
   notionPageId: string;
   todoistTaskId: string;
 };
@@ -51,7 +50,6 @@ export type RefileProject = {
 };
 
 export type RefileCandidate = {
-  linkId: string;
   notionPageId: string;
   todoistTaskId: string;
   /** Todoist content, so the audit trail and error rows name something human. */
@@ -170,7 +168,6 @@ export function planRefileMoves(args: {
     if (normalizeTitleForMatch(projectTitle) === inboxKey) continue;
 
     const candidate: RefileCandidate = {
-      linkId: link.id,
       notionPageId: page.id,
       todoistTaskId: task.id,
       title: task.content,

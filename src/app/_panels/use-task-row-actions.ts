@@ -1,17 +1,48 @@
 "use client";
 
-import { useEffect, useRef, useState, useTransition } from "react";
+import { startTransition as startDetachedTransition, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import type { Subtask } from "@/lib/dashboard-data";
 import { formatDateOnlyLocal } from "@/lib/date-utils";
-import { formatHHMM } from "@/lib/utils";
-import { setTodoistTaskDueAction, toggleTaskDoneAction } from "../actions";
+import { formatHHMM, quote } from "@/lib/utils";
+import { useReadClock } from "./dashboard-clock";
+import { setTodoistTaskDueAction, toggleTaskDoneAction } from "./server-actions";
+import { offerUndo, showToast } from "./toasts";
 
-const UNDO_TIMEOUT_MS = 5_000;
-const MOVE_FEEDBACK_MS = 2_500;
+export type ReschedulePreset = {
+  /** The key that does it, while the row has focus. */
+  key: string;
+  label: string;
+  days: number;
+  /** The day in a sentence: "Moved … to tomorrow". */
+  when: string;
+};
 
+export const RESCHEDULE_PRESETS: readonly ReschedulePreset[] = [
+  { key: "t", label: "Today", days: 0, when: "today" },
+  { key: "m", label: "Tomorrow", days: 1, when: "tomorrow" },
+  { key: "w", label: "+1w", days: 7, when: "next week" },
+];
+
+/** Names the toast about a task, so that a second change takes the place of the first. */
+export const changeIdOf = (t: Subtask) => `change:${t.todoistTaskId ?? t.notionPageId}`;
+
+export function daysFrom(now: Date, days: number): Date {
+  const day = new Date(now);
+  day.setDate(day.getDate() + days);
+  return day;
+}
+
+/**
+ * Ticking and moving one task.
+ *
+ * Either usually takes the task out of the list it was in, and its row with it.
+ * So the way back is a toast, which outlives the row and must not lean on
+ * anything that goes with it.
+ */
 export function useTaskRowActions(t: Subtask) {
   const router = useRouter();
+  const readClock = useReadClock();
   const [done, setDone] = useState(t.done);
   const [lastSyncedDone, setLastSyncedDone] = useState(t.done);
   if (t.done !== lastSyncedDone) {
@@ -19,147 +50,82 @@ export function useTaskRowActions(t: Subtask) {
     setLastSyncedDone(t.done);
   }
   const [pending, startTransition] = useTransition();
-  const [expanded, setExpanded] = useState(false);
-  const [showUndo, setShowUndo] = useState(false);
-  const [moveMessage, setMoveMessage] = useState<string | null>(null);
-  const [moveError, setMoveError] = useState<string | null>(null);
-  const [toggleError, setToggleError] = useState<string | null>(null);
-  const undoTimerRef = useRef<number | null>(null);
-  const moveTimerRef = useRef<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    return () => {
-      if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
-      if (moveTimerRef.current) window.clearTimeout(moveTimerRef.current);
-    };
-  }, []);
-
+  const ids = { notionPageId: t.notionPageId, todoistTaskId: t.todoistTaskId };
   const canToggle = Boolean(t.notionPageId || t.todoistTaskId);
-  const canReschedule = !t.done && (Boolean(t.todoistTaskId) || Boolean(t.notionPageId));
+  const canReschedule = canToggle && !t.done;
 
-  const clearUndoTimer = () => {
-    if (undoTimerRef.current) {
-      window.clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
-  };
+  const offerWayBack = (message: string, undo: Parameters<typeof offerUndo>[0]["undo"]) =>
+    offerUndo({
+      id: changeIdOf(t),
+      message,
+      undo,
+      onUndone: () => startDetachedTransition(() => router.refresh()),
+    });
 
-  const clearMoveTimer = () => {
-    if (moveTimerRef.current) {
-      window.clearTimeout(moveTimerRef.current);
-      moveTimerRef.current = null;
-    }
-  };
+  const putDateBack = () =>
+    setTodoistTaskDueAction({
+      ...ids,
+      dueDate: t.date ? formatDateOnlyLocal(t.date) : null,
+      dueTime: t.date && t.dateHasTime ? formatHHMM(t.date) : null,
+    });
 
   const toggleDone = () => {
-    if (!canToggle) return;
+    // `pending` too: the keyboard shortcut doesn't go through the disabled
+    // checkbox, and a second tick on a repeating task would skip an occurrence.
+    if (!canToggle || pending) return;
     const next = !done;
     setDone(next);
-    setToggleError(null);
-    clearUndoTimer();
+    setError(null);
     startTransition(async () => {
-      const result = await toggleTaskDoneAction({
-        notionPageId: t.notionPageId,
-        todoistTaskId: t.todoistTaskId,
-        done: next,
-      });
+      const result = await toggleTaskDoneAction({ ...ids, done: next });
       if (!result.ok) {
         setDone(!next);
-        setToggleError(result.error);
+        setError(result.error);
         return;
       }
-      if (next) {
-        setShowUndo(true);
-        undoTimerRef.current = window.setTimeout(() => {
-          setShowUndo(false);
-          undoTimerRef.current = null;
-        }, UNDO_TIMEOUT_MS);
-      } else {
-        setShowUndo(false);
+      if (result.rolledForward) {
+        // A tick doesn't finish a repeating task, it moves it on.
+        offerWayBack(`${quote(t.title)} is done for now. It's back on its next date.`, putDateBack);
+      } else if (next) {
+        offerWayBack(`${quote(t.title)} is done.`, () =>
+          toggleTaskDoneAction({ ...ids, done: false }),
+        );
       }
-      router.refresh();
-    });
-  };
-
-  const undoDone = () => {
-    clearUndoTimer();
-    setShowUndo(false);
-    setDone(false);
-    setToggleError(null);
-    startTransition(async () => {
-      const result = await toggleTaskDoneAction({
-        notionPageId: t.notionPageId,
-        todoistTaskId: t.todoistTaskId,
-        done: false,
+      startTransition(() => {
+        // Open again, on its next date. Untick it together with the refresh, or
+        // the old date flashes back first.
+        if (result.rolledForward) setDone(false);
+        router.refresh();
       });
-      if (!result.ok) {
-        setDone(true);
-        setToggleError(result.error);
-        return;
-      }
-      router.refresh();
     });
   };
 
-  const reschedule = (daysFromNow: number, label: string) => {
-    if (!canReschedule) return;
-    const target = new Date();
-    target.setDate(target.getDate() + daysFromNow);
-    const iso = formatDateOnlyLocal(target);
-    setMoveError(null);
-    setToggleError(null);
-    setMoveMessage(`Moved to ${label}`);
-    clearMoveTimer();
-    moveTimerRef.current = window.setTimeout(() => {
-      setMoveMessage(null);
-      moveTimerRef.current = null;
-    }, MOVE_FEEDBACK_MS);
+  const reschedule = ({ days, when }: ReschedulePreset) => {
+    if (!canReschedule || pending) return;
+    const dueDate = formatDateOnlyLocal(daysFrom(readClock(), days));
+    if (t.date && formatDateOnlyLocal(t.date) === dueDate) {
+      showToast({ id: "already-due", message: `${quote(t.title)} is already due ${when}.` });
+      return;
+    }
+    setError(null);
     startTransition(async () => {
       const result = await setTodoistTaskDueAction({
-        todoistTaskId: t.todoistTaskId,
-        notionPageId: t.notionPageId,
-        dueDate: iso,
+        ...ids,
+        dueDate,
         // A preset moves the day, not the time — carrying the existing
         // time-of-day over keeps "2:30p today" from becoming an all-day task.
         dueTime: t.dateHasTime && t.date ? formatHHMM(t.date) : null,
       });
       if (!result.ok) {
-        setMoveError(result.error);
-        setMoveMessage(null);
-        clearMoveTimer();
+        setError(result.error);
         return;
       }
-      router.refresh();
+      offerWayBack(`Moved ${quote(t.title)} to ${when}.`, putDateBack);
+      startTransition(() => router.refresh());
     });
   };
 
-  return {
-    done,
-    pending,
-    expanded,
-    setExpanded,
-    showUndo,
-    moveMessage,
-    moveError,
-    toggleError,
-    canToggle,
-    canReschedule,
-    toggleDone,
-    undoDone,
-    reschedule,
-  };
+  return { done, pending, error, canToggle, canReschedule, toggleDone, reschedule };
 }
-
-export type ReschedulePreset = {
-  key: string;
-  label: string;
-  days: number;
-  hint: string;
-  title?: string;
-};
-
-export const RESCHEDULE_PRESETS: readonly ReschedulePreset[] = [
-  { key: "t", label: "Today", days: 0, hint: "today" },
-  { key: "m", label: "Tomorrow", days: 1, hint: "tomorrow" },
-  { key: "w", label: "+1w", days: 7, hint: "next week", title: "Push out 1 week" },
-];

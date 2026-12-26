@@ -54,13 +54,11 @@ const AUTH_HOSTS = new Set([
   "oauth2.googleapis.com",
 ]);
 
-// The web app polls on its own, but a laptop that slept for hours comes back
-// showing stale data — reload if the page has been sitting untouched.
-const STALE_AFTER_MS = 10 * 60 * 1000;
-
 let mainWindow = null;
 let appOrigin = null;
-let lastLoadedAt = 0;
+/** When the server last accepted the desktop token. */
+let signedInAt = 0;
+let signingIn = false;
 let quitting = false;
 
 function userFile(name) {
@@ -200,6 +198,15 @@ function getJson(url) {
   });
 }
 
+/** The session Auth.js has given us, or an empty string. It cuts a long one in pieces. */
+async function sessionCookie() {
+  const cookies = await session.defaultSession.cookies.get({ url: appOrigin });
+  return cookies
+    .filter((cookie) => cookie.name.includes("session-token"))
+    .map((cookie) => cookie.value)
+    .join("");
+}
+
 /**
  * Exchange the desktop token for an ordinary Auth.js session cookie. Google
  * blocks its own OAuth inside an embedded browser, so the app never shows a
@@ -214,6 +221,7 @@ async function signInWithDesktopToken() {
   }
 
   try {
+    const before = await sessionCookie();
     const { csrfToken } = await getJson(`${appOrigin}/api/auth/csrf`);
     if (!csrfToken) return false;
 
@@ -228,11 +236,11 @@ async function signInWithDesktopToken() {
       return false;
     }
 
-    const cookies = await session.defaultSession.cookies.get({ url: appOrigin });
-    const signedIn = cookies.some((c) => c.name.includes("session-token"));
-    if (!signedIn) {
-      console.warn("desktop sign-in: rejected — does DESKTOP_TOKEN match?");
-    }
+    // The cookie of a session that has ended can still be there, so look for a new one.
+    const after = await sessionCookie();
+    const signedIn = after !== "" && after !== before;
+    if (signedIn) signedInAt = Date.now();
+    else console.warn("desktop sign-in: rejected — does DESKTOP_TOKEN match?");
     return signedIn;
   } catch (error) {
     console.warn(`desktop sign-in: ${error.message}`);
@@ -244,14 +252,28 @@ async function loadDashboard() {
   const url = dashboardUrl();
   appOrigin = new URL(url).origin;
 
-  const cookies = await session.defaultSession.cookies
-    .get({ url: appOrigin })
-    .catch(() => []);
-  if (!cookies.some((cookie) => cookie.name.includes("session-token"))) {
-    await signInWithDesktopToken();
-  }
+  if (!(await sessionCookie().catch(() => ""))) await signInWithDesktopToken();
 
   mainWindow.loadURL(url);
+}
+
+/**
+ * Sign in again when the server has sent us to the sign-in page: the session has
+ * ended, or there was no network when the app started. The button on that page
+ * leads to Google, which refuses to sign anyone in here.
+ *
+ * The server says in `from` where we wanted to go. After "Sign out" it is not
+ * there, and the page stays.
+ */
+async function signInAgain(landedOn) {
+  const { origin, pathname, searchParams } = new URL(landedOn);
+  if (origin !== appOrigin || pathname !== "/sign-in" || !searchParams.has("from")) return;
+  // Accepted a moment ago and sent here all the same. Going on would never end.
+  if (signingIn || Date.now() - signedInAt < 60_000) return;
+  signingIn = true;
+  const signedIn = await signInWithDesktopToken();
+  signingIn = false;
+  if (signedIn) openDashboard();
 }
 
 function showOfflinePage() {
@@ -260,10 +282,19 @@ function showOfflinePage() {
   });
 }
 
-function reloadIfStale() {
+/**
+ * The page keeps itself up to date, but its timers stand still while the Mac
+ * sleeps, and nothing tells it that it is awake again. Focus is what it takes for
+ * "somebody is back": it looks for news at once.
+ *
+ * This used to be a reload, which lost what was being typed, and right after
+ * waking up there was often no network yet to load the page from.
+ */
+function wakePage() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (Date.now() - lastLoadedAt < STALE_AFTER_MS) return;
-  mainWindow.webContents.reload();
+  mainWindow.webContents
+    .executeJavaScript('window.dispatchEvent(new Event("focus"))')
+    .catch(() => {});
 }
 
 function createWindow() {
@@ -296,14 +327,9 @@ function createWindow() {
     mainWindow.hide();
   });
 
-  mainWindow.on("show", reloadIfStale);
-  mainWindow.on("focus", reloadIfStale);
-
   const contents = mainWindow.webContents;
 
-  contents.on("did-finish-load", () => {
-    lastLoadedAt = Date.now();
-  });
+  contents.on("did-navigate", (_event, url) => signInAgain(url));
 
   contents.on("will-navigate", (event, target) => {
     if (isInternal(target)) return;
@@ -405,7 +431,7 @@ if (!app.requestSingleInstanceLock()) {
     applyClientHints();
     buildMenu();
     createWindow();
-    powerMonitor.on("resume", reloadIfStale);
+    powerMonitor.on("resume", wakePage);
 
     app.on("activate", () => {
       if (!mainWindow || mainWindow.isDestroyed()) {

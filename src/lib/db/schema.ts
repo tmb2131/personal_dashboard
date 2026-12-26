@@ -116,6 +116,16 @@ export const gcalEvents = pgTable("gcal_events", {
 
 // ---------- Link layer ----------
 
+/**
+ * What is happening to a pair right now, so that nothing else acts on it halfway:
+ *
+ * - `todoist`: a tick on a repeating task is on its way. Until the page has moved
+ *   to the next date, its Done must not complete another occurrence.
+ * - `dashboard`: the page is being moved to another project, so its Todoist task
+ *   must not be filed by the old one.
+ *
+ * `notion` is no longer used.
+ */
 export const pendingOrigin = pgEnum("pending_origin", [
   "notion",
   "todoist",
@@ -130,6 +140,7 @@ export const taskLinks = pgTable(
     todoistTaskId: text("todoist_task_id").notNull().unique(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     lastSyncAt: timestamp("last_sync_at", { withTimezone: true }).notNull().defaultNow(),
+    /** What both sides looked like when they last agreed. See `sync/link-record.ts`. */
     lastSyncHash: text("last_sync_hash").notNull(),
     pendingOrigin: pendingOrigin("pending_origin"),
   },
@@ -156,7 +167,12 @@ export const categoryProjectLinks = pgTable(
 // ---------- Operational ----------
 
 export const syncState = pgTable("sync_state", {
-  source: text("source").primaryKey(), // 'notion' | 'todoist' | `gcal:${calendarId}`
+  /**
+   * 'notion' | 'todoist' | `gcal:${calendarId}`, and 'reconcile' for the daily check.
+   * That one keeps when it last finished in `lastFullSyncAt`, and since when a run is
+   * at work in `lastIncrementalAt`.
+   */
+  source: text("source").primaryKey(),
   cursor: text("cursor"), // sync_token / nextSyncToken / page cursor
   channelId: text("channel_id"), // for gcal push channels
   /** Google channel `resourceId` (required to stop a watch) */

@@ -15,8 +15,8 @@
  * called "Inbox" on both sides.
  */
 
-import { and, eq } from "drizzle-orm";
-import { db, notionPageColumns, schema } from "@/lib/db";
+import { and, eq, isNull } from "drizzle-orm";
+import { db, schema } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
 import { mapBoundedConcurrent } from "@/lib/sync/concurrency";
 import { createNotionMirrorForTodoistTask } from "@/lib/sync/cross-post";
@@ -28,6 +28,7 @@ import {
 } from "@/lib/sync/notion-backfill-utils";
 import { createNotionTopLevelTodo } from "@/lib/sync/notion";
 import { collectRecurringProjectIds } from "@/lib/sync/todoist-projects";
+import { unlinkedNotionTasks, unlinkedTodoistTasks } from "@/lib/sync/unlinked";
 
 /**
  * The Notion project row unfiled work lands in. Named to match Todoist's own
@@ -38,9 +39,10 @@ export const NOTION_INBOX_PROJECT_TITLE = "Inbox";
 /**
  * Lower than the Todoist-side cap (25) on purpose. Creating one Notion page
  * costs a `pages.create` plus the read that syncs it back, against a rate limit
- * of roughly three requests a second, and this pass shares a 60s function with
- * a full refresh, the drift scan and the other backfill. `remaining` reports
- * what is left so the UI can say "run it again" rather than quietly truncating.
+ * of roughly three requests a second, and this pass shares the five minutes of its
+ * function with a full refresh, the drift scan and the other backfill. `remaining`
+ * reports what is left so the UI can say "run it again" rather than quietly
+ * truncating.
  */
 export const NOTION_BACKFILL_LIMIT = 20;
 
@@ -64,7 +66,7 @@ export type NotionBackfillSummary = {
   errors: { todoistTaskId: string; title: string; error: string }[];
 };
 
-function emptySummary(): NotionBackfillSummary {
+export function nothingMirroredToNotion(): NotionBackfillSummary {
   return {
     candidates: 0,
     created: 0,
@@ -77,7 +79,7 @@ function emptySummary(): NotionBackfillSummary {
 }
 
 export async function createMissingNotionMirrors(): Promise<NotionBackfillSummary> {
-  const summary = emptySummary();
+  const summary = nothingMirroredToNotion();
 
   if (!process.env.NOTION_TOKEN) {
     summary.error = "NOTION_TOKEN missing";
@@ -89,14 +91,9 @@ export async function createMissingNotionMirrors(): Promise<NotionBackfillSummar
     return summary;
   }
 
-  const [links, tasks, projects, pages] = await Promise.all([
-    db
-      .select({
-        notionPageId: schema.taskLinks.notionPageId,
-        todoistTaskId: schema.taskLinks.todoistTaskId,
-      })
-      .from(schema.taskLinks),
-    db.select().from(schema.todoistTasks).where(eq(schema.todoistTasks.checked, false)),
+  const [tasks, pages, projects, projectRows] = await Promise.all([
+    unlinkedTodoistTasks(),
+    unlinkedNotionTasks(),
     db
       .select({
         id: schema.todoistProjects.id,
@@ -104,33 +101,24 @@ export async function createMissingNotionMirrors(): Promise<NotionBackfillSummar
         parentId: schema.todoistProjects.parentId,
       })
       .from(schema.todoistProjects),
+    // Finished ones as well: a finished project is still where its name points, and
+    // leaving it out would only mean a second row by that name.
     db
-      .select(notionPageColumns)
+      .select({ id: schema.notionPages.id, title: schema.notionPages.title })
       .from(schema.notionPages)
       .where(
         and(
+          isNull(schema.notionPages.parentId),
           eq(schema.notionPages.archived, false),
           eq(schema.notionPages.ignore, false),
         ),
       ),
   ]);
 
-  const linkedNotionPageIds = new Set(links.map((l) => l.notionPageId));
-  const linkedTodoistTaskIds = new Set(links.map((l) => l.todoistTaskId));
-  // Project rows keep their Done ones: a finished project is still where its
-  // name points, and dropping it would only mean a second row by that name.
-  const projectRows = pages.filter((p) => p.parentId == null);
-  const unlinkedNotionTitles = new Set(
-    pages
-      .filter((p) => p.parentId != null && p.status !== "Done" && !linkedNotionPageIds.has(p.id))
-      .map((p) => normalizeTitleForMatch(p.title)),
-  );
-
   const selection = selectNotionMirrorCandidates({
     tasks,
-    linkedTodoistTaskIds,
     excludedProjectIds: collectRecurringProjectIds(projects),
-    unlinkedNotionTitles,
+    unlinkedNotionTitles: new Set(pages.map((p) => normalizeTitleForMatch(p.title))),
     limit: NOTION_BACKFILL_LIMIT,
   });
 
@@ -179,9 +167,7 @@ export async function createMissingNotionMirrors(): Promise<NotionBackfillSummar
 
   // Inbox needs no special case in the name map — it is one of these rows, and
   // a Todoist project called "Inbox" finds it by name like any other.
-  const projectPageIdByTitle = buildProjectPageIdByTitle(
-    projectRows.map((p) => ({ id: p.id, title: p.title })),
-  );
+  const projectPageIdByTitle = buildProjectPageIdByTitle(projectRows);
   const projectNameById = new Map(projects.map((p) => [p.id, p.name]));
 
   await mapBoundedConcurrent(selection.create, CREATE_CONCURRENCY, async (t) => {

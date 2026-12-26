@@ -1,51 +1,50 @@
 "use client";
 
-import { useCallback, useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
-import { formatDateOnlyLocal, msUntilNextLocalMidnight } from "@/lib/date-utils";
+import { formatDateOnlyLocal } from "@/lib/date-utils";
+import { askServer } from "./ask-server";
+import { useNow } from "./dashboard-clock";
+
+/** Time for a server whose clock is a little behind to reach the new day as well. */
+const MARGIN_MS = 60_000;
 
 /**
- * Re-renders the dashboard when the local date rolls over.
+ * Re-renders the dashboard when its day ends.
  *
  * Today / Overdue / Next 3 Days are bucketed server-side from the `now` of the
- * render that produced this payload, while the header and footer clocks tick on
- * their own. Without this, a tab left open overnight shows the new date above
- * yesterday's task buckets.
+ * render that produced this payload, while the header clock ticks on its own.
+ * Without this, a tab left open overnight shows the new date above yesterday's
+ * task buckets.
+ *
+ * It goes by that same clock. A timer set for midnight stands still while a laptop
+ * sleeps, and then goes off hours into the next day.
  */
 export function DayRolloverRefresh({ now }: { now: Date }) {
   const router = useRouter();
-  const renderedDayKey = formatDateOnlyLocal(new Date(now));
+  const clock = useNow();
+  const refreshedFor = useRef("");
+  const drawnFor = formatDateOnlyLocal(now);
+  const today = formatDateOnlyLocal(new Date(clock.getTime() - MARGIN_MS));
 
-  const refreshIfDayChanged = useCallback(() => {
-    if (document.visibilityState !== "visible") return;
-    if (formatDateOnlyLocal(new Date()) === renderedDayKey) return;
-    router.refresh();
-  }, [router, renderedDayKey]);
-
+  // Runs with every tick, so what fails now is tried again half a minute later.
   useEffect(() => {
-    let timer: number | null = null;
-
-    const armMidnightTimer = () => {
-      timer = window.setTimeout(() => {
-        timer = null;
-        refreshIfDayChanged();
-        // Re-arm even when the refresh was skipped (hidden tab), so a tab that
-        // stays open for several days keeps checking.
-        armMidnightTimer();
-      }, msUntilNextLocalMidnight(new Date()));
-    };
-
-    // Background tabs throttle timers, so a tab woken from overnight sleep gets
-    // its rollover from this listener rather than the timer above.
-    document.addEventListener("visibilitychange", refreshIfDayChanged);
-    refreshIfDayChanged();
-    armMidnightTimer();
-
+    // Once a day is enough: a computer with the wrong date never gets there.
+    if (today <= drawnFor || refreshedFor.current === today) return;
+    // The clock also ticks when someone comes back to the tab.
+    if (document.visibilityState !== "visible") return;
+    let current = true;
+    // Ask first. A refresh that gets no answer loads the page anew, and a laptop
+    // that has just woken up has no network yet: the dashboard would be gone.
+    void askServer("/api/sync/version", "GET").then(({ ok }) => {
+      if (!ok || !current) return;
+      refreshedFor.current = today;
+      router.refresh();
+    });
     return () => {
-      if (timer != null) window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", refreshIfDayChanged);
+      current = false;
     };
-  }, [refreshIfDayChanged]);
+  }, [router, clock, today, drawnFor]);
 
   return null;
 }

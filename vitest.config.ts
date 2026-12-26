@@ -14,4 +14,9 @@ export default defineConfig({
       "@": fileURLToPath(new URL("./src", import.meta.url)),
     },
   },
+  test: {
+    // next-auth imports "next/server", which Node by itself can't find: Next
+    // doesn't list what it exports. Vite can, for the packages that it handles.
+    server: { deps: { inline: ["next-auth"] } },
+  },
 });

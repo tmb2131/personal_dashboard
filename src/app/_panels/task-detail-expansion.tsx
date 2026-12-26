@@ -1,285 +1,267 @@
 "use client";
 
-import { useState, useTransition, type KeyboardEvent } from "react";
+import { useId, useState, useTransition, type KeyboardEvent } from "react";
 import { useRouter } from "next/navigation";
 import type { Subtask } from "@/lib/dashboard-data";
-import { cn, formatRelativeDay, formatTimeWithSuffix } from "@/lib/utils";
+import { formatDateOnlyLocal } from "@/lib/date-utils";
+import { canBeFiled } from "@/lib/task-abilities";
+import { cn, formatHHMM } from "@/lib/utils";
+import { BUTTON, FIELD, MAIN_BUTTON } from "./controls";
+import { useNow } from "./dashboard-clock";
+import { useProjectPicklist } from "./project-picklist-context";
 import {
-  setTodoistTaskContentAction,
-  setTodoistTaskDescriptionAction,
+  moveTaskToProjectAction,
   setTodoistTaskDueAction,
-  updateProjectSubtaskAction,
-} from "../actions";
+  updateTaskAction,
+} from "./server-actions";
+import { TaskElsewhere } from "./task-elsewhere";
+import { daysFrom } from "./use-task-row-actions";
 
-type CrossPostResult = { ok: true } | { ok: false; error: string };
-
-function toDateInputValue(d: Date): string {
-  const pad = (n: number) => n.toString().padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-function toTimeInputValue(d: Date): string {
-  const pad = (n: number) => n.toString().padStart(2, "0");
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-export function formatTaskDue(t: Subtask): string {
-  if (!t.date) return "No due date";
-  const day = formatRelativeDay(t.date);
-  return t.dateHasTime ? `${day} ${formatTimeWithSuffix(t.date)}` : day;
-}
+const DUE_PRESETS = [
+  { label: "Today", days: 0 },
+  { label: "Tomorrow", days: 1 },
+  { label: "Next week", days: 7 },
+] as const;
 
 export function TaskDetailExpansion({
   t,
-  extraError,
+  focusTitle,
+  onClose,
 }: {
   t: Subtask;
-  extraError?: string | null;
+  /** When opened from the keyboard. After a tap it would bring up the one on screen. */
+  focusTitle: boolean;
+  onClose: () => void;
 }) {
   const router = useRouter();
+  const now = useNow();
+  const picklist = useProjectPicklist();
+  const id = useId();
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
-  const initialDue = t.date;
-  const initialTitle = t.title;
-  const initialDescription = t.description ?? "";
-  const initialDueDate = initialDue ? toDateInputValue(initialDue) : "";
-  const initialDueTime = initialDue && t.dateHasTime ? toTimeInputValue(initialDue) : "";
-  const [titleDraft, setTitleDraft] = useState(initialTitle);
-  const [descriptionDraft, setDescriptionDraft] = useState(initialDescription);
-  const [dueDateDraft, setDueDateDraft] = useState(initialDueDate);
-  const [dueTimeDraft, setDueTimeDraft] = useState(initialDueTime);
-  const canEditDue = Boolean(t.todoistTaskId || t.notionPageId);
-  const canEditTodoist = Boolean(t.todoistTaskId);
-  const canEditTitle = Boolean(t.notionPageId || t.todoistTaskId);
-  const titleChanged = titleDraft.trim() !== initialTitle.trim();
-  const titleValid = titleDraft.trim().length > 0;
-  const descriptionChanged = canEditTodoist && descriptionDraft !== initialDescription;
-  const dueChanged = canEditDue && (dueDateDraft !== initialDueDate || dueTimeDraft !== initialDueTime);
-  const hasChanges = titleChanged || descriptionChanged || dueChanged;
-  const canSave = hasChanges && (!titleChanged || titleValid);
 
-  const discard = () => {
-    setTitleDraft(initialTitle);
-    setDescriptionDraft(initialDescription);
-    setDueDateDraft(initialDueDate);
-    setDueTimeDraft(initialDueTime);
-    setError(null);
-  };
+  // As it was on opening. An edit made elsewhere can come in while this is open,
+  // and what was left alone here must not be saved over it.
+  const [initial] = useState(() => ({
+    title: t.title,
+    description: t.description ?? "",
+    dueDate: t.date ? formatDateOnlyLocal(t.date) : "",
+    dueTime: t.date && t.dateHasTime ? formatHHMM(t.date) : "",
+    projectId: t.projectId ?? "",
+  }));
+  const [draft, setDraft] = useState(initial);
+  const edit = (change: Partial<typeof draft>) => setDraft((prev) => ({ ...prev, ...change }));
 
-  const saveAll = () => {
-    if (!canSave) return;
+  const titleChanged = draft.title.trim() !== initial.title.trim();
+  const descriptionChanged = draft.description !== initial.description;
+  const dueChanged = draft.dueDate !== initial.dueDate || draft.dueTime !== initial.dueTime;
+  const projectChanged = draft.projectId !== initial.projectId;
+  const hasChanges = titleChanged || descriptionChanged || dueChanged || projectChanged;
+  const canSave = hasChanges && draft.title.trim().length > 0;
+
+  // Its own project may be done, or a trip that is booked, and is not on offer then.
+  const projects =
+    t.projectId && !picklist.some((p) => p.id === t.projectId)
+      ? [{ id: t.projectId, title: t.projectTitle ?? "(untitled)" }, ...picklist]
+      : picklist;
+
+  const save = () => {
+    if (!canSave || pending) return;
     setError(null);
     startTransition(async () => {
-      const nextTitle = titleDraft.trim();
-      const nextDescription = descriptionDraft;
-      const nextDueDate = dueDateDraft || null;
-      const nextDueTime = dueDateDraft ? (dueTimeDraft || null) : null;
+      const task = { notionPageId: t.notionPageId, todoistTaskId: t.todoistTaskId };
 
-      if (titleChanged && t.notionPageId) {
-        // updateProjectSubtaskAction writes title + due + description in one call
-        // (Notion + linked Todoist). Fold any concurrent changes in.
-        const result = await updateProjectSubtaskAction({
-          notionPageId: t.notionPageId,
-          title: nextTitle,
-          dueDate: dueChanged ? nextDueDate : initialDueDate || null,
-          description: descriptionChanged ? nextDescription : initialDescription,
-        });
-        if (!result.ok) {
-          setError(result.error);
-          return;
-        }
-        // If due also changed and we passed it above, we're done. Same for
-        // description. But Todoist due/time updates need the time component,
-        // which the project action does not accept — push it separately when
-        // a time-of-day was added/changed.
-        if (dueChanged && nextDueTime !== initialDueTime) {
-          const dueResult = await setTodoistTaskDueAction({
-            todoistTaskId: t.todoistTaskId,
-            notionPageId: t.notionPageId,
-            dueDate: nextDueDate,
-            dueTime: nextDueTime,
-          });
-          if (!dueResult.ok) {
-            setError(dueResult.error);
-            return;
-          }
-        }
-        router.refresh();
-        return;
-      }
-
-      const steps: Array<() => Promise<CrossPostResult>> = [];
-      if (titleChanged && !t.notionPageId && t.todoistTaskId) {
+      const steps: Array<() => Promise<{ ok: true } | { ok: false; error: string }>> = [];
+      if (titleChanged || descriptionChanged) {
         steps.push(() =>
-          setTodoistTaskContentAction({ todoistTaskId: t.todoistTaskId!, content: nextTitle }),
+          updateTaskAction({
+            ...task,
+            ...(titleChanged ? { title: draft.title.trim() } : {}),
+            ...(descriptionChanged ? { description: draft.description } : {}),
+          }),
         );
       }
+      // The due date goes separately: only that action takes a time.
       if (dueChanged) {
         steps.push(() =>
           setTodoistTaskDueAction({
-            todoistTaskId: t.todoistTaskId,
-            notionPageId: t.notionPageId,
-            dueDate: nextDueDate,
-            dueTime: nextDueTime,
+            ...task,
+            dueDate: draft.dueDate || null,
+            dueTime: (draft.dueDate && draft.dueTime) || null,
           }),
         );
       }
-      if (descriptionChanged && t.todoistTaskId) {
+      // Last, because a new Notion page is made from what the task is by then.
+      if (projectChanged) {
         steps.push(() =>
-          setTodoistTaskDescriptionAction({
-            todoistTaskId: t.todoistTaskId!,
-            description: nextDescription,
+          moveTaskToProjectAction({
+            ...task,
+            source: t.source,
+            currentParentPageId: t.projectId,
+            targetParentPageId: draft.projectId,
           }),
         );
       }
 
-      for (const step of steps) {
+      for (const [index, step] of steps.entries()) {
         const result = await step();
-        if (!result.ok) {
-          setError(result.error);
-          return;
-        }
+        if (result.ok) continue;
+        setError(result.error);
+        // What came before it did go through.
+        if (index > 0) router.refresh();
+        return;
       }
-      router.refresh();
+      // Close together with the refresh, or the old task flashes back first.
+      startTransition(() => {
+        onClose();
+        router.refresh();
+      });
     });
   };
 
-  const handleTitleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") {
+  const discard = () => {
+    setDraft(initial);
+    setError(null);
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
       e.preventDefault();
-      saveAll();
-    } else if (e.key === "Escape") {
+      // The first one drops what was typed, the next one closes.
+      if (hasChanges) discard();
+      else onClose();
+    } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      discard();
+      save();
     }
   };
 
-  const setRelativeDue = (daysFromNow: number) => {
-    const d = new Date();
-    d.setDate(d.getDate() + daysFromNow);
-    setDueDateDraft(toDateInputValue(d));
-  };
-
-  const clearDue = () => {
-    setDueDateDraft("");
-    setDueTimeDraft("");
-  };
-
   return (
-    <div className="mt-2 ml-[30px] space-y-2 rounded border border-border bg-bg-elevated/60 p-2">
-      {canEditTitle && (
-        <div className="space-y-1">
-          <div className="text-[11px] text-fg-subtle">Title</div>
-          <input
-            type="text"
-            value={titleDraft}
-            onChange={(e) => setTitleDraft(e.target.value)}
-            onKeyDown={handleTitleKeyDown}
-            disabled={pending}
-            placeholder="Task title"
-            aria-label="Task title"
-            className="w-full rounded border border-border bg-bg px-2 py-1.5 text-[12px] text-fg focus:border-fg-muted"
-          />
-        </div>
-      )}
-      <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-subtle">
-        <span>Due: {formatTaskDue(t)}</span>
-        {canEditDue && (
-          <>
-            <button
-              type="button"
-              onClick={() => setRelativeDue(0)}
-              disabled={pending}
-              className={cn(
-                "rounded border border-border px-1.5 py-0.5 hover:text-fg disabled:opacity-50",
-                dueDateDraft === toDateInputValue(new Date()) && "border-fg-muted text-fg",
-              )}
-            >
-              Today
-            </button>
-            <button
-              type="button"
-              onClick={() => setRelativeDue(1)}
-              disabled={pending}
-              className="rounded border border-border px-1.5 py-0.5 hover:text-fg disabled:opacity-50"
-            >
-              Tomorrow
-            </button>
-            <button
-              type="button"
-              onClick={() => setRelativeDue(7)}
-              disabled={pending}
-              className="rounded border border-border px-1.5 py-0.5 hover:text-fg disabled:opacity-50"
-            >
-              Next week
-            </button>
-            <button
-              type="button"
-              onClick={clearDue}
-              disabled={pending}
-              className="rounded border border-border px-1.5 py-0.5 hover:text-fg disabled:opacity-50"
-            >
-              No date
-            </button>
-          </>
-        )}
+    <div
+      onKeyDown={handleKeyDown}
+      className="mt-2 space-y-2.5 rounded border border-border bg-bg-elevated/60 p-2.5 text-[11px] text-fg-subtle"
+    >
+      <div className="space-y-1">
+        <label htmlFor={`${id}-title`}>Title</label>
+        <input
+          id={`${id}-title`}
+          autoFocus={focusTitle}
+          value={draft.title}
+          onChange={(e) => edit({ title: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.metaKey || e.ctrlKey) return;
+            e.preventDefault();
+            save();
+          }}
+          disabled={pending}
+          className={cn(FIELD, "w-full px-2 py-1.5 text-[12px]")}
+        />
       </div>
-      {canEditDue && (
-        <div className="flex flex-wrap items-center gap-1.5">
+
+      <div className="space-y-1">
+        <span id={`${id}-due`}>Due</span>
+        <div
+          role="group"
+          aria-labelledby={`${id}-due`}
+          className="flex flex-wrap items-center gap-1.5"
+        >
           <input
             type="date"
-            value={dueDateDraft}
-            onChange={(e) => setDueDateDraft(e.target.value)}
+            value={draft.dueDate}
+            onChange={(e) => edit({ dueDate: e.target.value })}
             disabled={pending}
-            className="rounded border border-border bg-bg px-1.5 py-0.5 text-[11px] text-fg"
+            aria-label="Due date"
+            className={cn(FIELD, "px-1.5 py-1")}
           />
           <input
             type="time"
-            value={dueTimeDraft}
-            onChange={(e) => setDueTimeDraft(e.target.value)}
-            disabled={pending || !dueDateDraft}
-            aria-label="Due time"
-            title="Optional due time"
-            className="rounded border border-border bg-bg px-1.5 py-0.5 text-[11px] text-fg disabled:opacity-50"
+            value={draft.dueTime}
+            onChange={(e) => edit({ dueTime: e.target.value })}
+            disabled={pending || !draft.dueDate}
+            aria-label="Due time, optional"
+            title="Due time, optional"
+            className={cn(FIELD, "px-1.5 py-1")}
           />
+          {DUE_PRESETS.map(({ label, days }) => {
+            const day = formatDateOnlyLocal(daysFrom(now, days));
+            return (
+              <button
+                key={label}
+                type="button"
+                onClick={() => edit({ dueDate: day })}
+                disabled={pending}
+                aria-pressed={draft.dueDate === day}
+                className={cn(BUTTON, draft.dueDate === day && "border-fg-subtle text-fg")}
+              >
+                {label}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => edit({ dueDate: "", dueTime: "" })}
+            disabled={pending}
+            aria-pressed={!draft.dueDate}
+            className={cn(BUTTON, !draft.dueDate && "border-fg-subtle text-fg")}
+          >
+            No date
+          </button>
+        </div>
+        {t.dueIsRecurring && <p>It repeats. A new date moves only the next time.</p>}
+      </div>
+
+      {canBeFiled(t) && projects.length > 0 && (
+        <div className="space-y-1">
+          <label htmlFor={`${id}-project`}>Project</label>
+          <select
+            id={`${id}-project`}
+            value={draft.projectId}
+            onChange={(e) => edit({ projectId: e.target.value })}
+            disabled={pending}
+            className={cn(FIELD, "block w-full px-1.5 py-1 text-[12px]")}
+          >
+            {!t.projectId && <option value="">None, only in Todoist</option>}
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.title}
+              </option>
+            ))}
+          </select>
+          {!t.notionPageId && projectChanged && <p>This adds it to Notion as well.</p>}
         </div>
       )}
 
-      <div className="text-[11px] text-fg-subtle">Description</div>
-      {canEditTodoist ? (
+      <div className="space-y-1">
+        <label htmlFor={`${id}-description`}>Description</label>
         <textarea
-          value={descriptionDraft}
-          onChange={(e) => setDescriptionDraft(e.target.value)}
+          id={`${id}-description`}
+          value={draft.description}
+          onChange={(e) => edit({ description: e.target.value })}
           rows={3}
           disabled={pending}
-          placeholder="Add task details..."
-          className="w-full resize-y rounded border border-border bg-bg px-2 py-1.5 text-[12px] text-fg focus:border-fg-muted"
+          className={cn(FIELD, "block w-full resize-y px-2 py-1.5 text-[12px]")}
         />
-      ) : (
-        <div className="text-[12px] text-fg-subtle">{t.description?.trim() || "No description."}</div>
-      )}
-      {(canEditTitle || canEditDue || canEditTodoist) && (
-        <div className="flex items-center gap-2 pt-1 text-[11px]">
-          <button
-            type="button"
-            onClick={saveAll}
-            disabled={pending || !canSave}
-            className="rounded border border-border bg-bg px-2 py-0.5 text-fg-muted hover:text-fg disabled:opacity-50"
-          >
-            {pending ? "Saving..." : "Save"}
-          </button>
-          <button
-            type="button"
-            onClick={discard}
-            disabled={pending || !hasChanges}
-            className="rounded border border-border bg-bg px-2 py-0.5 text-fg-muted hover:text-fg disabled:opacity-50"
-          >
-            Discard
-          </button>
-        </div>
-      )}
-      {(error || extraError) && (
-        <div className="text-[11px] text-danger">{error ?? extraError}</div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={save}
+          disabled={pending || !canSave}
+          title="Save (⌘⏎)"
+          className={MAIN_BUTTON}
+        >
+          {pending ? "Saving…" : "Save"}
+        </button>
+        <button type="button" onClick={onClose} disabled={pending} className={BUTTON}>
+          {hasChanges ? "Cancel" : "Close"}
+        </button>
+        <TaskElsewhere t={t} />
+      </div>
+      {error && (
+        <p role="alert" className="text-danger">
+          {error}
+        </p>
       )}
     </div>
   );

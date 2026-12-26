@@ -3,11 +3,14 @@ import { after } from "next/server";
 import crypto from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { db, schema } from "@/lib/db";
+import { secretsMatch } from "@/lib/secrets";
 import { logAudit } from "@/lib/sync/audit";
 import { adoptExactTitleMatches } from "@/lib/sync/link-adoption";
 import { createMissingTodoistMirrors } from "@/lib/sync/mirror-backfill";
 import { mirrorTodoistFromNotion } from "@/lib/sync/orchestrator";
 import { syncNotion, syncNotionEntitiesByIds } from "@/lib/sync/notion";
+import { reconcileNotionSyncResult } from "@/lib/sync/notion-reconcile";
+import { unlinkedNotionTasks } from "@/lib/sync/unlinked";
 import {
   MAX_WEBHOOK_BODY_BYTES,
   collectNotionEventIdsFromPayload,
@@ -19,6 +22,10 @@ import {
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
+/**
+ * Anyone can call this address, so nothing goes to the database until the signature
+ * has been checked. What is refused before that only reaches the server log.
+ */
 export async function POST(req: NextRequest) {
   const body = await req.text();
   if (body.length > MAX_WEBHOOK_BODY_BYTES) {
@@ -29,7 +36,7 @@ export async function POST(req: NextRequest) {
   try {
     json = JSON.parse(body) as Record<string, unknown>;
   } catch {
-    await logAudit({ source: "webhook-notion", op: "parse_error", error: "invalid json" });
+    console.warn("[notion-webhook] refused: not JSON");
     return NextResponse.json({ error: "bad json" }, { status: 400 });
   }
 
@@ -43,20 +50,14 @@ export async function POST(req: NextRequest) {
 
   const secret = process.env.NOTION_WEBHOOK_SECRET;
   if (!secret && isProductionRuntime()) {
-    await logAudit({
-      source: "webhook-notion",
-      op: "missing_secret_rejected",
-    });
+    console.error("[notion-webhook] refused: NOTION_WEBHOOK_SECRET is not set");
     return NextResponse.json({ error: "webhook secret is required in production" }, { status: 503 });
   }
   if (secret) {
     const sig = req.headers.get("x-notion-signature") ?? "";
     const expected = "sha256=" + crypto.createHmac("sha256", secret).update(body).digest("hex");
-    if (!safeEqual(sig, expected)) {
-      await logAudit({
-        source: "webhook-notion",
-        op: "signature_invalid",
-      });
+    if (!secretsMatch(sig, expected)) {
+      console.warn("[notion-webhook] refused: wrong signature");
       return NextResponse.json({ error: "invalid signature" }, { status: 401 });
     }
   }
@@ -98,11 +99,6 @@ export async function POST(req: NextRequest) {
   after(() => runNotionWebhookWork({ pageIds, eventIds, fingerprint }));
 
   return NextResponse.json({ ok: true });
-}
-
-function safeEqual(a: string, b: string) {
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
 
 async function runNotionWebhookWork({
@@ -156,15 +152,20 @@ async function runNotionWebhookWork({
       // which is every task newly typed into Notion. Run the reconcile's
       // create path for just these pages so Todoist hears about them now.
       try {
-        await adoptExactTitleMatches();
-        const created = await createMissingTodoistMirrors({ onlyPageIds: limitedPageIds });
-        if (created.created || created.errors.length || created.error) {
-          await logAudit({
-            source: "webhook-notion",
-            op: "mirror_created",
-            payload: { fingerprint, eventId: eventIds[0] ?? null, ...created },
-            error: created.error,
+        const unlinked = await unlinkedNotionTasks(limitedPageIds);
+        if (unlinked.length) {
+          await adoptExactTitleMatches();
+          const created = await createMissingTodoistMirrors({
+            onlyPageIds: unlinked.map((page) => page.id),
           });
+          if (created.created || created.errors.length || created.error) {
+            await logAudit({
+              source: "webhook-notion",
+              op: "mirror_created",
+              payload: { fingerprint, eventId: eventIds[0] ?? null, ...created },
+              error: created.error,
+            });
+          }
         }
       } catch (e) {
         await logAudit({
@@ -188,7 +189,7 @@ async function runNotionWebhookWork({
       });
     } else {
       // Structural event with no page IDs — fall back to a full sync to pick up the change.
-      await syncNotion();
+      await reconcileNotionSyncResult(await syncNotion(), "webhook-notion");
       await logAudit({
         source: "webhook-notion",
         op: "full_sync_fallback",
@@ -207,7 +208,7 @@ async function runNotionWebhookWork({
     });
     if (limitedPageIds.length === 0) {
       try {
-        await syncNotion();
+        await reconcileNotionSyncResult(await syncNotion(), "webhook-notion");
         await logAudit({
           source: "webhook-notion",
           op: "full_sync_recover",

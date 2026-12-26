@@ -1,13 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "crons": [
-    {
-      "path": "/api/sync/reconcile",
-      "schedule": "0 7 * * *"
-    },
-    {
+  "schedules": {
+    "sync": {
       "path": "/api/sync/run",
-      "schedule": "30 6 * * *"
+      "schedule": "0 * * * *"
+    },
+    "reconcile": {
+      "path": "/api/sync/reconcile",
+      "schedule": "15 5 * * *",
+      "timezone": "Europe/London"
     }
-  ]
+  }
 }

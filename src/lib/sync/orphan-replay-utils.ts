@@ -23,6 +23,14 @@ export const TODOIST_COMPLETION_OPS = new Set([
   "error",
 ]);
 
+/** What the replay logs when it has made up for one. Without these it would redo it every day. */
+export const REPLAY_OPS = new Set([
+  "replay",
+  "replay_item_deleted",
+  "replay_project",
+  "replay_project_deleted",
+]);
+
 export type AuditRowPayload = Record<string, unknown> | null;
 export type AuditRowLite = { op: string; payload: AuditRowPayload };
 
@@ -47,7 +55,7 @@ export function pairOrphans(
 
     if (row.op === "event_received") {
       received.set(fingerprint, payload);
-    } else if (completionOps.has(row.op) || row.op === "replay") {
+    } else if (completionOps.has(row.op) || REPLAY_OPS.has(row.op)) {
       completedFingerprints.add(fingerprint);
     }
   }

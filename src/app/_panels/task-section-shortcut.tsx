@@ -1,50 +1,25 @@
 "use client";
 
 import { useEffect } from "react";
-import { isEditableTarget } from "@/lib/utils";
+import { isForPage, isShiftKey } from "./shortcuts";
 
-function isVisible(el: HTMLElement): boolean {
-  return el.offsetParent !== null;
-}
+const isVisible = (el: HTMLElement) => el.offsetParent !== null;
 
-function firstFocusable(section: HTMLElement): HTMLElement | null {
-  const target = section.querySelector<HTMLElement>("[data-task-focus-target]");
-  if (target && isVisible(target)) return target;
-  const fallback = section.querySelector<HTMLElement>(
-    "button, [tabindex]:not([tabindex='-1'])",
-  );
-  return fallback && isVisible(fallback) ? fallback : null;
-}
-
+/** ⇧T goes to the first task of a list, and from there to the next list. */
 export function TaskSectionShortcut() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (!e.shiftKey) return;
-      if (e.key !== "T" && e.key !== "t") return;
-      if (isEditableTarget(e.target)) return;
-
-      const sections = Array.from(
-        document.querySelectorAll<HTMLElement>("[data-task-section]"),
-      ).filter(isVisible);
+      if (!isForPage(e) || !isShiftKey(e, "t")) return;
+      const sections = [...document.querySelectorAll<HTMLElement>("[data-task-section]")].filter(
+        isVisible,
+      );
       if (sections.length === 0) return;
-
       e.preventDefault();
 
-      const active = document.activeElement as HTMLElement | null;
-      const currentSection = active?.closest<HTMLElement>("[data-task-section]") ?? null;
-      const currentIndex = currentSection ? sections.indexOf(currentSection) : -1;
-
-      let targetSection: HTMLElement;
-      if (currentIndex === -1 || sections.length === 1) {
-        targetSection = sections[0];
-      } else {
-        targetSection = sections[(currentIndex + 1) % sections.length];
-      }
-
-      const focusTarget = firstFocusable(targetSection);
-      focusTarget?.focus();
+      const here = document.activeElement?.closest<HTMLElement>("[data-task-section]");
+      const next = sections[((here ? sections.indexOf(here) : -1) + 1) % sections.length];
+      const task = next.querySelector<HTMLElement>("[data-task-focus-target]");
+      (task && isVisible(task) ? task : next.querySelector("button"))?.focus();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

@@ -1,6 +1,6 @@
 // Read-only drift report between Notion To-Dos and Todoist, using neither the
 // Neon cache nor task_links (both unavailable while the Neon quota is blown).
-// Pairs by normalized title, the same heuristic as sync/link-backfill.ts.
+// Pairs by normalized title, the same heuristic as sync/link-adoption.ts.
 //   TZ=UTC npx tsx scripts/drift-report.ts
 import dotenv from "dotenv";
 
@@ -59,7 +59,7 @@ async function notionPages(): Promise<NPage[]> {
 }
 
 async function todoistTasks(): Promise<TTask[]> {
-  const { TodoistApi } = await import("@doist/todoist-api-typescript");
+  const { TodoistApi } = await import("@doist/todoist-sdk");
   const a = new TodoistApi(process.env.TODOIST_TOKEN!) as unknown as {
     getTasks: (a: { cursor?: string | null; limit?: number }) => Promise<{ results: TTask[]; nextCursor: string | null }>;
   };

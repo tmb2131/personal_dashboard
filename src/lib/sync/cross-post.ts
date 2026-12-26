@@ -1,35 +1,27 @@
 import { eq } from "drizzle-orm";
-import { TodoistApi } from "@doist/todoist-api-typescript";
-import { db, schema } from "@/lib/db";
-import { notionShouldMirrorToTodoist, PRIORITY_NOTION_TO_TODOIST } from "@/lib/sync/mappings";
+import { db, notionCategoryColumns, notionPageColumns, schema, todoistTaskColumns } from "@/lib/db";
+import {
+  IN_PROGRESS_LABEL,
+  notionShouldMirrorToTodoist,
+  pairFieldsFromNotion,
+  PRIORITY_NOTION_TO_TODOIST,
+  type NotionPage,
+} from "@/lib/sync/mappings";
 import { createTodoPageFromTodoistMirror } from "@/lib/sync/notion";
 import {
   insertTaskLinkForPair,
   mirrorNotionFromTodoist,
   mirrorTodoistFromNotion,
 } from "@/lib/sync/orchestrator";
-import { getInboxProjectId, syncTodoistTasksByIds } from "@/lib/sync/todoist";
-
-function todoistApi() {
-  const token = process.env.TODOIST_TOKEN;
-  if (!token) throw new Error("TODOIST_TOKEN missing");
-  return new TodoistApi(token);
-}
-
-function toYmd(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
+import { addTodoistTask, getMirrorProject, todoistDueArgs } from "@/lib/sync/todoist";
 
 /** Sub-task → parent row title; top-level → category title when set (Notion “project” context). */
 async function notionProjectNameLabel(
-  p: typeof schema.notionPages.$inferSelect,
+  p: Pick<NotionPage, "parentId" | "categoryId">,
 ): Promise<string | null> {
   if (p.parentId) {
     const [parent] = await db
-      .select()
+      .select(notionPageColumns)
       .from(schema.notionPages)
       .where(eq(schema.notionPages.id, p.parentId));
     const name = parent?.title?.trim();
@@ -37,7 +29,7 @@ async function notionProjectNameLabel(
   }
   if (p.categoryId) {
     const [cat] = await db
-      .select()
+      .select(notionCategoryColumns)
       .from(schema.notionCategories)
       .where(eq(schema.notionCategories.id, p.categoryId));
     return cat?.title?.trim() || null;
@@ -49,7 +41,10 @@ function truncateTodoistLabel(s: string): string {
   return s.replace(/\s+/g, " ").trim().slice(0, 60);
 }
 
-/** Create a Todoist task from a Notion to-do row and insert `task_links`. */
+/**
+ * Create a Todoist task from a Notion to-do row and link the two. It goes where
+ * the reconcile would have put it, unless told otherwise.
+ */
 export async function pushNotionPageToTodoist(
   notionPageId: string,
   options?: { todoistProjectId?: string },
@@ -60,7 +55,7 @@ export async function pushNotionPageToTodoist(
     .where(eq(schema.taskLinks.notionPageId, notionPageId));
   if (existing) throw new Error("This Notion task is already linked to Todoist");
 
-  const [p] = await db.select().from(schema.notionPages).where(eq(schema.notionPages.id, notionPageId));
+  const [p] = await db.select(notionPageColumns).from(schema.notionPages).where(eq(schema.notionPages.id, notionPageId));
   if (!p) throw new Error("Notion page not found");
   if (p.archived || p.ignore) throw new Error("Cannot sync archived or ignored tasks");
   if (!notionShouldMirrorToTodoist(p)) {
@@ -70,34 +65,25 @@ export async function pushNotionPageToTodoist(
   }
   if (p.status === "Done") throw new Error("Done tasks are not pushed to Todoist");
 
-  const projectId = options?.todoistProjectId ?? (await getInboxProjectId());
+  const projectId = options?.todoistProjectId ?? (await getMirrorProject()).id;
+  const projectLabel = await notionProjectNameLabel(p);
+  const labels = [
+    ...(projectLabel ? [truncateTodoistLabel(projectLabel)] : []),
+    ...(p.status === "In progress" ? [IN_PROGRESS_LABEL] : []),
+  ];
 
-  const api = todoistApi();
-  const args: Record<string, unknown> = {
+  const task = await addTodoistTask({
     content: p.title,
     projectId,
-  };
-  if (p.notes?.trim()) {
-    args.description = p.notes.trim();
-  }
-  if (p.dateStart) {
-    if (p.dateIsDatetime) args.dueDatetime = p.dateStart.toISOString();
-    else args.dueDate = toYmd(p.dateStart);
-  }
-  if (p.priority) {
-    const pr = PRIORITY_NOTION_TO_TODOIST[p.priority];
-    if (pr) args.priority = pr;
-  }
-
-  const projectLabel = await notionProjectNameLabel(p);
-  if (projectLabel) {
-    args.labels = [truncateTodoistLabel(projectLabel)];
-  }
-
-  const created = await api.addTask(args as never);
-  await syncTodoistTasksByIds([created.id]);
-  await insertTaskLinkForPair(notionPageId, created.id);
-  await mirrorTodoistFromNotion(notionPageId);
+    ...todoistDueArgs(pairFieldsFromNotion(p).date),
+    ...(p.notes?.trim() ? { description: p.notes.trim() } : {}),
+    ...(p.priority ? { priority: PRIORITY_NOTION_TO_TODOIST[p.priority] } : {}),
+    ...(labels.length ? { labels } : {}),
+  });
+  await insertTaskLinkForPair(notionPageId, task.id);
+  // The pair exists now, so trouble from here on is not a failure to make it. The
+  // mirror has logged it, and the next pass picks it up.
+  await mirrorTodoistFromNotion(notionPageId).catch(() => {});
 }
 
 /**
@@ -119,7 +105,8 @@ export async function createNotionMirrorForTodoistTask(
   });
 
   await insertTaskLinkForPair(pageId, task.id);
-  await mirrorNotionFromTodoist(task.id);
+  // As in `pushNotionPageToTodoist`: by now the pair exists.
+  await mirrorNotionFromTodoist(task.id).catch(() => {});
   return { notionPageId: pageId };
 }
 
@@ -134,11 +121,11 @@ export async function pushTodoistTaskToNotion(
     .where(eq(schema.taskLinks.todoistTaskId, todoistTaskId));
   if (existing) throw new Error("This Todoist task is already linked to Notion");
 
-  const [row] = await db.select().from(schema.todoistTasks).where(eq(schema.todoistTasks.id, todoistTaskId));
+  const [row] = await db.select(todoistTaskColumns).from(schema.todoistTasks).where(eq(schema.todoistTasks.id, todoistTaskId));
   if (!row) throw new Error("Todoist task not found");
 
   const [parentPage] = await db
-    .select()
+    .select(notionPageColumns)
     .from(schema.notionPages)
     .where(eq(schema.notionPages.id, notionParentPageId));
   if (!parentPage) throw new Error("Parent Notion page not found");

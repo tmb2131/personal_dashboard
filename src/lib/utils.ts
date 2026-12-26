@@ -1,14 +1,13 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { formatDateOnlyLocal } from "@/lib/date-utils";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-export function formatRelativeDay(d: Date, now = new Date()): string {
-  const startOfDay = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate());
-  const ms = startOfDay(d).getTime() - startOfDay(now).getTime();
-  const days = Math.round(ms / 86_400_000);
+export function formatRelativeDay(d: Date, now: Date): string {
+  const days = daysBetween(now, d);
   if (days === 0) return "Today";
   if (days === 1) return "Tomorrow";
   if (days === -1) return "Yesterday";
@@ -16,8 +15,9 @@ export function formatRelativeDay(d: Date, now = new Date()): string {
   return d.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 }
 
-export function clamp(n: number, lo: number, hi: number) {
-  return Math.max(lo, Math.min(hi, n));
+/** A title inside a sentence, cut short enough to keep it one. */
+export function quote(title: string): string {
+  return `“${title.length > 60 ? `${title.slice(0, 57).trimEnd()}…` : title}”`;
 }
 
 const DOT_BY_CATEGORY: Record<string, string> = {
@@ -64,13 +64,6 @@ export type DayBucket = {
   monthLabel: string;
 };
 
-export function bucketKey(d: Date): string {
-  const y = d.getFullYear();
-  const m = (d.getMonth() + 1).toString().padStart(2, "0");
-  const day = d.getDate().toString().padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
 export function makeDayBuckets(now: Date, days = 3): DayBucket[] {
   const out: DayBucket[] = [];
   for (let i = 0; i < days; i++) {
@@ -83,7 +76,7 @@ export function makeDayBuckets(now: Date, days = 3): DayBucket[] {
       .toLocaleDateString("en-GB", { day: "numeric", month: "short" })
       .toUpperCase()
       .replace(".", "");
-    out.push({ key: bucketKey(d), label, date: d, monthLabel });
+    out.push({ key: formatDateOnlyLocal(d), label, date: d, monthLabel });
   }
   return out;
 }
@@ -102,6 +95,7 @@ export function formatHHMM(d: Date): string {
   return `${d.getHours().toString().padStart(2, "0")}:${d.getMinutes().toString().padStart(2, "0")}`;
 }
 
+/** Midnights between two dates: 1 from tonight to tomorrow morning, however few the hours. */
 export function daysBetween(a: Date, b: Date): number {
   const startOfDay = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate());
   return Math.round((startOfDay(b).getTime() - startOfDay(a).getTime()) / 86_400_000);
@@ -110,7 +104,7 @@ export function daysBetween(a: Date, b: Date): number {
 /**
  * Returns true when the user is actively typing into a form field
  * (inputs, textareas, native selects, or any contenteditable host). Use this to
- * suppress global keyboard shortcuts (e.g. ⌃⌘N, ⌃⌘D) from firing while the
+ * suppress global keyboard shortcuts (e.g. ⇧N, ⇧D) from firing while the
  * caret is in a form field.
  *
  * Checks both the event target and `document.activeElement` because key events

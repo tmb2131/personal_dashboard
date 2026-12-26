@@ -1,7 +1,7 @@
 /**
  * Pacing for the dashboard's background sync loop.
  *
- * Split out from `auto-todoist-sync.tsx` so the ladder can be unit-tested — the
+ * Split out from `auto-sync.tsx` so the ladder can be unit-tested — the
  * component around it is all timers and listeners, and there is no DOM
  * environment configured for vitest.
  */

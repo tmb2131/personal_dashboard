@@ -22,6 +22,8 @@ export function normalizeProjectName(name: string): string {
  * key off when the API flag is missing.
  */
 export const TODOIST_INBOX_PROJECT_NAME = "inbox";
+/** That flag, under each name it has had. */
+export const TODOIST_INBOX_FLAGS = ["inboxProject", "isInboxProject", "inbox_project", "is_inbox_project"];
 
 export const RECURRING_PROJECT_NAME = "recurring";
 

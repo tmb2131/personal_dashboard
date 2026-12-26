@@ -1,22 +1,42 @@
 name: Background sync
 
-# Vercel Hobby crons can fire at most once a day, so the 30-minute background
-# cadence lives here. SYNC_TRIGGER_SECRET must match the SYNC_TRIGGER_SECRET
-# env var on the Vercel project. Note: GitHub pauses scheduled workflows after
-# 60 days of repo inactivity (the daily Vercel cron on /api/sync/run is the
-# backstop).
+# Vercel runs both of these by itself (see `vercel.json`): the sync every hour, the
+# reconcile every night. This is the second pair of hands, for when that stops
+# working. It is also the alarm, because GitHub sends an email when a run fails.
+#
+# SYNC_TRIGGER_SECRET must be the same here and on Vercel.
+#
+# Four times a day is what GitHub made of "every 30 minutes": it skips most runs of a
+# busy schedule. In a public repo it also stops after 60 days without a commit.
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "23 9,15,21 * * *"
+    - cron: "23 3 * * *" # The nightly one, which reconciles as well.
   workflow_dispatch:
 
+# The answers name tasks and calendars, which have no place in a log, so they are
+# dropped. One bad minute at Notion or Todoist is no reason for an email, so a failed
+# call is tried twice more.
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DASHBOARD: https://personal-dashboard-five-sable.vercel.app
+      SECRET: ${{ secrets.SYNC_TRIGGER_SECRET }}
     steps:
-      - name: Run full sync
+      - name: Sync everything
         run: |
-          curl -fsS -X POST \
-            -H "Authorization: Bearer ${{ secrets.SYNC_TRIGGER_SECRET }}" \
-            https://personal-dashboard-five-sable.vercel.app/api/sync/run
+          curl --fail --silent --show-error --output /dev/null \
+            --max-time 320 --retry 2 --retry-delay 60 \
+            --request POST --header "Authorization: Bearer $SECRET" \
+            "$DASHBOARD/api/sync/run"
+
+      - name: Reconcile Notion and Todoist
+        if: ${{ !cancelled() && github.event.schedule != '23 9,15,21 * * *' }}
+        run: |
+          curl --fail --silent --show-error --output /dev/null \
+            --max-time 320 --retry 2 --retry-delay 60 \
+            --request POST --header "Authorization: Bearer $SECRET" \
+            "$DASHBOARD/api/sync/reconcile"

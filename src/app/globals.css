@@ -4,6 +4,7 @@
  * Foreground ramp is tuned so every step clears WCAG AA (4.5:1) against its own
  * background — much of the UI renders these at 10-12px, where the old lighter
  * greys sat near 2.3:1. Light mode: fg 13.3:1, fg-muted 6.5:1, fg-subtle 4.9:1.
+ * The accent is for dots, rings and outlines. As text it is accent-fg.
  */
 :root {
   --bg: #f5f1e8;
@@ -14,6 +15,7 @@
   --border: #e6dfcf;
   --border-strong: #d4ccb8;
   --accent: #5b6cff;
+  --accent-fg: #4454e4;
   --accent-soft: #e7e9ff;
   --done: #16a34a;
   --danger: #b42318;
@@ -31,10 +33,6 @@
   --dot-family: #ef4444;
   --dot-personal: #71717a;
   --dot-default: #a8a193;
-
-  /* Default interaction timing; use with Tailwind `duration-200` + `motion-reduce:duration-0` on components. */
-  --motion-duration: 200ms;
-  --motion-ease: cubic-bezier(0.33, 1, 0.68, 1);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -47,6 +45,7 @@
     --border: #332f28;
     --border-strong: #4a463d;
     --accent: #8a99ff;
+    --accent-fg: #8a99ff;
     --accent-soft: #1e1f3a;
     --done: #4ade80;
     --danger: #f87171;
@@ -66,6 +65,7 @@
   --border: #332f28;
   --border-strong: #4a463d;
   --accent: #8a99ff;
+  --accent-fg: #8a99ff;
   --accent-soft: #1e1f3a;
   --done: #4ade80;
   --danger: #f87171;
@@ -84,6 +84,7 @@
   --border: #e6dfcf;
   --border-strong: #d4ccb8;
   --accent: #5b6cff;
+  --accent-fg: #4454e4;
   --accent-soft: #e7e9ff;
   --done: #16a34a;
   --danger: #b42318;
@@ -102,6 +103,7 @@
   --color-border: var(--border);
   --color-border-strong: var(--border-strong);
   --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
   --color-accent-soft: var(--accent-soft);
   --color-done: var(--done);
   --color-danger: var(--danger);
@@ -152,22 +154,52 @@ body {
   border-color: var(--border);
 }
 
-.no-scrollbar::-webkit-scrollbar { display: none; }
-.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
-
-@keyframes nowPulse {
-  0%, 100% { opacity: 0.85; }
-  50% { opacity: 1; }
-}
-.now-line { animation: nowPulse 3s ease-in-out infinite; }
-
-@media (prefers-reduced-motion: reduce) {
-  :root {
-    --motion-duration: 0ms;
+/*
+ * Takes a touch a little outside a small control, which keeps its size. Only for
+ * fingers: a mouse hits what it points at. Sideways it reaches less far, because
+ * that is where the neighbours are.
+ *
+ * Where controls stand close together, what is seen wins and the margins share the
+ * rest. Otherwise the lower half of a time belongs to the button that moves the task
+ * by a week. So `::before` holds the control's own box on layer 2, and the margin,
+ * `::after`, is below that. The margins of a tick and of a PillSelect are in between.
+ */
+@utility tap-area {
+  @media (pointer: coarse) {
+    position: relative;
+    &::before,
+    &::after {
+      content: "";
+      position: absolute;
+    }
+    &::before {
+      inset: 0;
+      z-index: 2;
+    }
+    &::after {
+      inset: -0.625rem -0.25rem;
+    }
   }
+}
 
-  .now-line {
-    animation: none;
-    opacity: 1;
+/* iOS zooms in on a focused field with smaller text than this, and stays there. */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.5rem);
   }
 }

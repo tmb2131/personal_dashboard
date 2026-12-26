@@ -11,8 +11,8 @@
     "build": "npm run icon && electron-builder --mac --arm64"
   },
   "devDependencies": {
-    "electron": "^40.0.0",
-    "electron-builder": "^26.0.12"
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.1"
   },
   "build": {
     "appId": "com.tombrosens.personaldashboard",

@@ -14,7 +14,7 @@
  * the next date.
  */
 
-import { TodoistApi } from "@doist/todoist-api-typescript";
+import { TodoistApi } from "@doist/todoist-sdk";
 import { and, eq, isNull, lt, ne, or, type SQL } from "drizzle-orm";
 import { rangeEndAfterMove } from "@/lib/date-utils";
 import { db, notionPageColumns, schema, todoistTaskColumns } from "@/lib/db";

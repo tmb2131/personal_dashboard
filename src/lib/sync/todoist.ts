@@ -1,4 +1,4 @@
-import { TodoistApi } from "@doist/todoist-api-typescript";
+import { TodoistApi } from "@doist/todoist-sdk";
 import { db, schema } from "@/lib/db";
 import { incomingDiffers, takeIncoming } from "@/lib/db/upsert";
 import { and, eq, lte, notInArray } from "drizzle-orm";

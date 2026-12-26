@@ -59,7 +59,7 @@ async function notionPages(): Promise<NPage[]> {
 }
 
 async function todoistTasks(): Promise<TTask[]> {
-  const { TodoistApi } = await import("@doist/todoist-api-typescript");
+  const { TodoistApi } = await import("@doist/todoist-sdk");
   const a = new TodoistApi(process.env.TODOIST_TOKEN!) as unknown as {
     getTasks: (a: { cursor?: string | null; limit?: number }) => Promise<{ results: TTask[]; nextCursor: string | null }>;
   };

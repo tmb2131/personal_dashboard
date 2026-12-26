@@ -1,6 +1,6 @@
 "use server";
 
-import { TodoistApi } from "@doist/todoist-api-typescript";
+import { TodoistApi } from "@doist/todoist-sdk";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { auth } from "@/lib/auth";
 import {

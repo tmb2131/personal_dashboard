@@ -2,25 +2,23 @@
 
 One calm page that brings together Notion (projects, tasks, travel, life areas), Todoist (recurring/one-off doing), and Google Calendar (Tom + Sriya). Two-way syncs Notion tasks ↔ Todoist tasks so they stay in lockstep.
 
-The plan and architecture decisions live in [`/Users/tombrosens/.claude/plans/i-want-to-build-snuggly-backus.md`](../../.claude/plans/i-want-to-build-snuggly-backus.md). Read that first.
-
 ## Stack
 
 - **Next.js 16** App Router · TypeScript · Tailwind v4 · Geist
 - **Neon Postgres** + **Drizzle ORM** (synced cache of all three sources)
 - **Auth.js v5** with Google + email allowlist
 - **Signed webhook routes** for fan-in
-- `@notionhq/client` · `@doist/todoist-api-typescript` (v1) · `googleapis`
+- `@notionhq/client` · `@doist/todoist-sdk` · `googleapis`
 
 ## What's done (M0–M6)
 
 - Project scaffold, Drizzle schema, Auth.js with Google + email allowlist.
 - Notion sync (To-Dos + Categories) → Postgres (full + incremental page upserts for webhooks).
-- Google Calendar sync (Tom + Sriya, today and the next 14 days) → Postgres; **push watches** + `/api/webhooks/gcal`, and **self-healing watch renewal** from webhook/manual sync traffic (no cron required).
+- Google Calendar sync (Tom + Sriya, today and the next 14 days) → Postgres; **push watches** + `/api/webhooks/gcal`, renewed by every full sync before they end.
 - Todoist sync (tasks + projects) → Postgres (full + targeted task upserts for webhooks).
-- Linking model: `task_links` and `category_project_links` tables, plus a heuristic title-match backfill.
+- Linking model: `task_links`, one row per pair of a Notion page and a Todoist task.
 - **Reconcile** (every night, or the dashboard button) is the "make both apps agree" button. It refreshes the Notion and Todoist caches, then runs five passes:
-  1. **Adopt** — an unlinked Notion sub-task and an unlinked Todoist task that share a title *one-for-one* get the `task_links` row they were always missing, and are merged: what one side left blank is filled in from the other, and where both are filled in and disagree the newer one wins. Two rows on either side stay ambiguous and are reported, never guessed at; `link-backfill.ts` is where a human resolves those.
+  1. **Adopt** — an unlinked Notion sub-task and an unlinked Todoist task that share a title *one-for-one* get the `task_links` row they were always missing, and are merged: what one side left blank is filled in from the other, and where both are filled in and disagree the newer one wins. Two rows on either side stay ambiguous and are reported, never guessed at. Give each pair a title of its own, the same in both apps, and the next run links them.
   2. **Drift** — compare every linked pair with what both sides looked like when they last agreed, and pass on whatever changed since.
   3. **Notion → Todoist** — create the Todoist side of Notion sub-tasks that never had one. New tasks land in the Todoist project named **Notion** (the inbox if there is no such project).
   4. **Todoist → Notion** — create the Notion side of Todoist tasks that never had one, filed under the Notion project row whose title matches their Todoist project and under the project row named **Inbox** when nothing matches. Todoist's own inbox is called "Inbox" too, so unfiled work lands in the Notion Inbox by the same rule. Tasks in the Todoist **Recurring** project (and anything nested under it) are habits, not tasks, and are left out entirely.
@@ -66,11 +64,7 @@ cp .env.example .env.local
 # fill in the values from step 1
 ```
 
-Defaults already set in `.env.example`:
-- `NOTION_TODOS_DATA_SOURCE_ID` = `e1123787-…` (the To-Dos collection)
-- `NOTION_CATEGORIES_DATA_SOURCE_ID` = `69b5b17a-…` (the Categories collection)
-- `GCAL_CALENDAR_IDS` = `thomas.brosens@gmail.com,sriya.sundaresan@gmail.com`
-- `ALLOWED_EMAIL` = `thomas.brosens@gmail.com`
+`.env.example` already names the two Notion data sources, the calendars, and the email address that may sign in. The secrets for webhooks, schedules and the Mac app can wait until you get to those sections.
 
 ### 3. Run migrations + start dev
 
@@ -80,7 +74,9 @@ npx drizzle-kit push     # creates tables on Neon
 npm run dev              # starts on http://localhost:3000
 ```
 
-Sign in with Google, then click **"Run sync now"** on the empty-state screen (or `curl -X POST http://localhost:3000/api/sync/run` from the terminal — but you must be signed in for it to work, so the button is easier).
+Sign in with Google, then click **Sync now** at the top right.
+
+Run `npx drizzle-kit push` again after every change to `src/lib/db/schema.ts`.
 
 `npm test` needs none of these credentials. The sync tests run the real webhook routes and server actions against an in-memory Todoist and Notion (`src/test/`) and a throwaway Postgres.
 
@@ -97,7 +93,7 @@ vercel --prod
 
 - **Notion:** [my-integrations → your integration → Webhooks](https://www.notion.so/my-integrations) → add subscription pointing at `https://<your-domain>/api/webhooks/notion`. Notion will POST a `verification_token` on first ping; the route echoes it. Copy the secret it shows into `NOTION_WEBHOOK_SECRET`.
 - **Todoist:** [Todoist App Console](https://developer.todoist.com/appconsole.html) → your app → Webhooks → URL `https://<your-domain>/api/webhooks/todoist`, events `item:*` and `project:*`. Copy the secret into `TODOIST_WEBHOOK_SECRET`.
-- **Google Calendar push:** watches call `https://<your-domain>/api/webhooks/gcal`. Channel renewal is automatic/self-healing during webhook and manual sync activity. Requires `GOOGLE_REFRESH_TOKEN` (and `APP_URL` / `VERCEL_URL` for the watch address).
+- **Google Calendar push:** watches call `https://<your-domain>/api/webhooks/gcal`. Every full sync renews the channels that are about to end. Requires `GOOGLE_REFRESH_TOKEN` (and `APP_URL` / `VERCEL_URL` for the watch address).
 
 ### Getting a `GOOGLE_REFRESH_TOKEN`
 
@@ -125,11 +121,11 @@ They need `CRON_SECRET` in Vercel (`openssl rand -hex 32`, then redeploy). Verce
 
 Think of the database before you make the first one run more often. Each run keeps it awake for five minutes, and on Neon's free plan it may be awake for about 400 hours a month. Every hour comes to 60 of those.
 
+That plan also stops for the rest of the month once 5 GB has been read out of the database, which has happened. The dashboard now needs about a tenth of it. It stays that way as long as nothing reads every finished task, or the `raw` columns, on each load (see `src/lib/db/index.ts`).
+
 `.github/workflows/background-sync.yml` calls the same routes from GitHub a few times a day, in case Vercel's schedules stop. It needs `SYNC_TRIGGER_SECRET`, with the same value in Vercel and in the repository's Actions secrets. GitHub emails you when one of its runs fails.
 
 **When the dashboard says the reconcile is late** (the sync status, top right), the nightly run isn't getting through. `vercel schedules executions list reconcile --since 7d` shows what came of the last ones: a 401 means that `CRON_SECRET` is missing, or was added after the last deployment. `vercel schedules invoke reconcile` runs it at once.
-
-After changing the Drizzle schema (e.g. new `sync_state.resource_id` column), run `npx drizzle-kit push` against your database.
 
 ## Mac app
 
@@ -146,9 +142,9 @@ in `src/lib/auth.ts`, and gets an ordinary Auth.js session in return.
 
 This costs nothing in capability: the session is only an access gate. Calendar
 reads run off `GOOGLE_REFRESH_TOKEN` server-side, because the session's Google
-access token expires about an hour into a 30-day session (see the comment in
-`src/app/api/sync/gcal/route.ts`). Browser sign-in is unchanged — Google still
-works there.
+access token expires about an hour into a 30-day session (see
+`getCalendarClient` in `src/lib/sync/gcal.ts`). Browser sign-in is unchanged —
+Google still works there.
 
 **Setup — one shared secret, in two places:**
 
@@ -169,7 +165,7 @@ Rotate by changing both and restarting the app.
 npm run mac
 ```
 
-That produces `desktop/dist/mac-arm64/Personal Dashboard.app` (plus a `.dmg`).
+This needs macOS 13 or later. It produces `desktop/dist/mac-arm64/Personal Dashboard.app` (plus a `.dmg`).
 Drag the app into `/Applications`:
 
 ```bash
@@ -178,9 +174,9 @@ cp -R "desktop/dist/mac-arm64/Personal Dashboard.app" /Applications/
 
 Behaviour worth knowing:
 
-- **It signs itself in.** No sign-in screen ever appears; it opens on the dashboard.
+- **It signs itself in**, and does so again when the session has ended. If the sign-in page stays, the token is missing or doesn't match the server's.
 - **Closing the window doesn't quit** — the app stays in the Dock, ready to click. Cmd+Q really quits.
-- It **reloads if the page has been idle for 10+ minutes** or after the Mac wakes, so you never look at stale data.
+- It **looks for news** when you come back to it and when the Mac wakes. What you were typing stays.
 - Window size and position are remembered; external links open in your real browser.
 - Cmd+Shift+H returns to the dashboard, Cmd+R reloads.
 
@@ -190,8 +186,8 @@ It points at `APP_URL` by default. To aim it elsewhere, either set
 
 The build is unsigned (ad-hoc). Because you build it locally it isn't quarantined,
 so it opens with no Gatekeeper prompt — but the `.dmg` will warn if you send it to
-another machine. Rebuild after deploying UI changes only if you changed the icon;
-otherwise the app picks up new deploys on its next reload.
+another machine. Rebuild it when something in `desktop/` or the icon has changed. A
+new version of the dashboard itself arrives by itself, or at once with Cmd+R.
 
 ## Repo layout
 
@@ -199,37 +195,51 @@ otherwise the app picks up new deploys on its next reload.
 src/
   app/
     page.tsx                 — dashboard (RSC)
-    actions.ts               — server actions for quick-add + toggle-done
+    actions.ts               — server actions: every change made on the dashboard
     sign-in/page.tsx
-    _panels/                 — TodayCalendar, TaskList, FooterStrip, QuickAdd, Clock
+    _panels/                 — everything on the page, one component per file
+      server-actions.ts      — those actions, made to answer even when there is no connection
+      auto-sync.tsx          — keeps an open page up to date; sync-pace.ts says how often
     api/
       auth/[...nextauth]/    — Auth.js handlers
-      sync/run/              — manual full-sync trigger
+      sync/run/              — full sync: the button, and every hour
+      sync/reconcile/        — nightly reconcile, and the clearing up around it
+      sync/{todoist,gcal,version}/ — what an open page asks for
       webhooks/{notion,todoist,gcal}/ — HMAC-verified (Notion/Todoist); GCal push uses Google headers
   lib/
     auth.ts                  — Auth.js config + allowlist
-    db/{index,schema}.ts     — Drizzle
+    secrets.ts               — who may call the scheduled routes
+    db/{index,schema}.ts     — Drizzle, and which columns to read
     sync/
       notion.ts              — pulls To-Dos + Categories
       todoist.ts             — pulls tasks + projects
       gcal.ts                — pulls the next two weeks of each calendar, renews the push watches
+      {notion,todoist}-reconcile.ts — pass on what a pull found changed
       orchestrator.ts        — link mirroring, merging new pairs, ticks on repeating tasks, dashboard toggle
+      link-record.ts         — what each side said when a pair last agreed, to tell who changed what since
       link-sync-rules.ts     — the decisions behind it, free of database and API calls
       todoist-recurrence.ts  — moves a repeating task without losing its repeat rule
-      audit.ts               — append-only audit_log writer
       mappings.ts            — Notion ↔ Todoist field translation (single source of truth)
-      link-backfill.ts       — heuristic title-match linker
+      cross-post.ts          — creates a task or page in the other app
       reconcile.ts           — refresh both caches, then adopt → drift → both backfills → refile
+      unlinked.ts            — finds the open work that only one app knows about
       link-adoption.ts       — links and merges unlinked rows that match one-for-one on title
       mirror-backfill.ts     — creates the Todoist side of never-mirrored Notion sub-tasks
       notion-backfill.ts     — creates the Notion side of never-mirrored Todoist tasks
       project-refile.ts      — moves linked Todoist inbox tasks into the project Notion filed them under
       todoist-projects.ts    — shared project-tree reading (which ids are Recurring)
+      orphan-replay.ts       — redoes webhooks that were cut short
+      data-version.ts        — tells an open page whether anything has changed
+      audit.ts               — writes audit_log, and clears it after a month
     calendars.ts             — whose calendar is whose
     dashboard-data.ts        — server-side data composition for the page
+    freshness.ts             — after how long a sync counts as late
+    quick-add*.ts            — reads dates, priorities and projects out of "Call Sam tomorrow 9am p1"
+    wall-clock.ts            — the dashboard's own time zone, wherever the browser is
     utils.ts                 — cn(), date helpers
   test/                      — in-memory Todoist and Notion for the sync tests
   proxy.ts                   — auth gate (was middleware.ts; renamed for Next 16)
+scripts/                     — to run by hand; the top of each says what it does
 desktop/
   main.js                    — Electron shell around the deployed app
   offline.html               — shown when the dashboard is unreachable

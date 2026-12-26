@@ -27,15 +27,15 @@ it points at another row. Nesting is capped at one level.
 
 2. Query To-Dos for **project** rows in that category: `Parent task` empty,
    `Status` not `Done`, not archived. Select at least `Task name`, `Status`,
-   `Focus`, `Key Next Step`, `Date`, `Deadline`.
+   `Focus`, `Key Next Step`, `Date`.
 
 3. **Only consider rows where `Key Next Step` is empty.** A non-empty value was
    either written by hand or by a previous run, and must be left alone. Overwrite
    an existing value only if the user explicitly asks for it in this session.
 
 4. For each remaining project, query its sub-tasks (`Parent task` pointing at
-   that project) with `Task name`, `Status`, `Date`, `Deadline` — the open ones
-   and their dates are what make the line concrete.
+   that project) with `Task name`, `Status`, `Date` — the open ones and their
+   dates are what make the line concrete.
 
 5. Draft one line per project:
    - Under ~90 characters, and never more than 200 (the dashboard rejects longer).
@@ -58,5 +58,5 @@ it points at another row. Nesting is capped at one level.
 ## Getting it back into the dashboard
 
 The Notion webhook picks these up and `syncNotionEntitiesByIds` refreshes the
-local cache, so open tabs update within ~30s. If a value doesn't appear, a signed-in
-`POST /api/sync/run` forces a full pull.
+local cache, so open tabs update within ~30s. If a value doesn't appear, **Sync now**
+on the dashboard forces a full pull.

@@ -39,6 +39,8 @@ What you change in one app shows up in the other. These cases are less obvious:
 - **Deleted in Todoist.** The Notion page becomes **Done** and keeps everything else. Undoing the deletion in Todoist reopens it. Reopening the page in Notion makes a new Todoist task.
 - **Archived, ignored or deleted in Notion.** The Todoist task is closed, unless it repeats: closing would only move it to its next date, so it is left as it is. Bringing the page back reopens the task.
 - **A status or priority the dashboard has no name for**, such as one you added in Notion yourself. It stays as it is until you change that same thing in Todoist, and the task is shown without it. The sync writes it to `audit_log` as `unknown_options`.
+- **Renamed in Notion.** The sync goes by names. If the column `Status`, `Date`, `Priority` or `Parent task` is called something else, it stops and says so, rather than clear that everywhere in Todoist. If an option is, such as **Done**, the tasks that have it keep it, but the dashboard can't give it to any others until it has its old name back.
+- **One app out of reach.** Reconcile then only compares the pairs that are linked already. It makes no new ones, since a task without a counterpart may just be one whose counterpart it can't see.
 
 ## Backups (Neon + optional `pg_dump`)
 

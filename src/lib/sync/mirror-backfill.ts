@@ -48,7 +48,7 @@ export type MirrorBackfillSummary = {
   errors: { notionPageId: string; title: string; error: string }[];
 };
 
-function emptySummary(): MirrorBackfillSummary {
+export function nothingMirrored(): MirrorBackfillSummary {
   return {
     candidates: 0,
     created: 0,
@@ -118,7 +118,7 @@ async function releaseClaim(claimId: string) {
 export async function createMissingTodoistMirrors(options?: {
   onlyPageIds?: string[];
 }): Promise<MirrorBackfillSummary> {
-  const summary = emptySummary();
+  const summary = nothingMirrored();
   const onlyPageIds = options?.onlyPageIds;
 
   if (!process.env.TODOIST_TOKEN) {

@@ -39,7 +39,13 @@ function summarize(r: ReconcileOk): { tone: ToastTone; message: string } {
     r.notionBackfill.created +
     r.adopted.adopted +
     r.refiled.moved;
+  const { notionError, todoistError } = r.refresh;
+  const unreadable = [
+    ...(notionError ? [`Notion (${notionError})`] : []),
+    ...(todoistError ? [`Todoist (${todoistError})`] : []),
+  ];
   const errorCount =
+    unreadable.length +
     r.errors.length +
     r.adopted.errors.length +
     r.backfill.errors.length +
@@ -66,10 +72,9 @@ function summarize(r: ReconcileOk): { tone: ToastTone; message: string } {
   if (r.refiled.skippedSubtasks) {
     notes.push(`${r.refiled.skippedSubtasks} left in inbox: Todoist sub-tasks.`);
   }
-  // A stale cache is worth naming: everything below it was decided against the
-  // last good copy rather than against what the app says right now.
-  if (r.refresh.notionError) notes.push(`Notion refresh failed: ${r.refresh.notionError}.`);
-  if (r.refresh.todoistError) notes.push(`Todoist refresh failed: ${r.refresh.todoistError}.`);
+  if (unreadable.length) {
+    notes.push(`Couldn't read ${unreadable.join(" or ")}, so only linked tasks were compared.`);
+  }
   if (r.backfill.error) notes.push(`Todoist backfill: ${r.backfill.error}.`);
   if (r.notionBackfill.error) notes.push(`Notion backfill: ${r.notionBackfill.error}.`);
   if (r.refiled.error) notes.push(`Inbox filing: ${r.refiled.error}.`);

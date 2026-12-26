@@ -110,13 +110,17 @@ function readOption<K extends OptionProperty>(p: AnyProp, key: K): OptionOf<K> |
     : null;
 }
 
-/** "Status: Blocked", for each option on these pages that `readOption` left out. */
+/** Where a page has an option that `readOption` leaves out. */
+function unreadableOptions(properties: AnyProp): OptionProperty[] {
+  return (Object.keys(KNOWN_OPTIONS) as OptionProperty[]).filter(
+    (key) => readOptionName(properties, key) && !readOption(properties, key),
+  );
+}
+
+/** "Status: Blocked", for each of those on these pages. */
 function unknownOptions(pages: { properties: AnyProp }[]): string[] {
   const names = pages.flatMap(({ properties }) =>
-    (Object.keys(KNOWN_OPTIONS) as OptionProperty[]).flatMap((key) => {
-      const name = readOptionName(properties, key);
-      return name && !readOption(properties, key) ? [`${key}: ${name}`] : [];
-    }),
+    unreadableOptions(properties).map((key) => `${key}: ${readOptionName(properties, key)}`),
   );
   return [...new Set(names)].sort();
 }
@@ -125,6 +129,26 @@ async function reportUnknownOptions(pages: { properties: AnyProp }[]) {
   const options = unknownOptions(pages);
   if (options.length) {
     await logAudit({ source: "notion-sync", op: "unknown_options", payload: { options } });
+  }
+}
+
+/** The columns that the sync can't do without, and what is in them. */
+const NEEDED_COLUMNS = {
+  Status: "status",
+  Date: "date",
+  Priority: "select",
+  "Parent task": "relation",
+} as const;
+
+/**
+ * Renaming or removing a column in Notion takes it off every page. That looks as if
+ * somebody had cleared it everywhere, and the sync would do the same in Todoist. So
+ * without one of these, read nothing at all.
+ */
+function assertColumns(properties: AnyProp) {
+  for (const [name, type] of Object.entries(NEEDED_COLUMNS)) {
+    if ((properties[name] as Prop | undefined)?.type === type) continue;
+    throw new Error(`The To-Dos in Notion have no "${name}" column any more (type: ${type})`);
   }
 }
 
@@ -138,6 +162,7 @@ export type NotionTodoRowInput = {
 /** Map a To-Dos data-source row or retrieved page into a DB insert shape. */
 export function mapTodoPageRow(p: NotionTodoRowInput, syncedAt: Date) {
   const props = p.properties;
+  assertColumns(props);
   const date = readDate(props, "Date");
   return {
     id: p.id,
@@ -176,8 +201,65 @@ function mapCategoryRow(
   };
 }
 
+type PageRow = ReturnType<typeof mapTodoPageRow>;
+
 const pages = schema.notionPages;
 const categories = schema.notionCategories;
+
+/** Which part of a row holds which option. */
+const OPTION_FIELDS = {
+  Status: "status",
+  Priority: "priority",
+  Focus: "focus",
+  "Trip Status": "tripStatus",
+} as const satisfies Record<OptionProperty, keyof PageRow>;
+
+/** What Notion offers to choose from in a column, if it says so. */
+function offeredIn(column: Prop | undefined): string[] | undefined {
+  const { options } = (column?.[column.type ?? ""] ?? {}) as { options?: { name: string }[] };
+  return options?.map((option) => option.name);
+}
+
+/**
+ * Somebody can rename an option in Notion, from "Done" to "Complete" say. The app
+ * can't read the new name, but the pages are what they were, so their rows go on
+ * saying so. Otherwise all finished tasks would look like ones that were opened again,
+ * and the sync would open them in Todoist too.
+ */
+async function keepRenamedOptions(rows: PageRow[]): Promise<PageRow[]> {
+  const unreadable = new Map(
+    rows.map((row) => [
+      row.id,
+      unreadableOptions((row.raw as { properties: AnyProp }).properties),
+    ]),
+  );
+  const ids = [...unreadable].flatMap(([id, options]) => (options.length ? [id] : []));
+  if (!ids.length) return rows;
+
+  const { properties } = await retrieveTodosDataSource();
+  const isGone = (option: OptionProperty, name: string) =>
+    offeredIn(properties[option])?.includes(name) === false;
+  const stored = await db
+    .select({
+      id: pages.id,
+      status: pages.status,
+      priority: pages.priority,
+      focus: pages.focus,
+      tripStatus: pages.tripStatus,
+    })
+    .from(pages)
+    .where(inArray(pages.id, ids));
+  const storedById = new Map(stored.map((row) => [row.id, row]));
+
+  return rows.map((row) => {
+    const kept = unreadable.get(row.id)!.flatMap((option) => {
+      const field = OPTION_FIELDS[option];
+      const name = storedById.get(row.id)?.[field];
+      return name && isGone(option, name) ? [[field, name]] : [];
+    });
+    return { ...row, ...Object.fromEntries(kept) };
+  });
+}
 
 /** What a to-do page says. The rest of its row is about the sync. */
 const PAGE_CONTENT = {
@@ -211,12 +293,9 @@ const CATEGORY_CONTENT = { title: categories.title, archived: categories.archive
  * others aren't mentioned: there are more of them every week, and what the database
  * sends back counts (see `notionPageColumns`).
  */
-async function upsertPages(
-  rows: ReturnType<typeof mapTodoPageRow>[],
-  readAt: Date,
-): Promise<string[]> {
+async function upsertPages(rows: PageRow[], readAt: Date): Promise<string[]> {
   const changed: string[] = [];
-  for (const batch of inBatches(rows)) {
+  for (const batch of inBatches(await keepRenamedOptions(rows))) {
     const written = await db
       .insert(pages)
       .values(batch)
@@ -473,6 +552,22 @@ export async function syncNotion(): Promise<SyncNotionResult> {
   };
 }
 
+/**
+ * Whether a failure means that this one page has gone.
+ *
+ * Notion says "not found" about every page once the database is out of the
+ * integration's reach, which moving it elsewhere in Notion can do. The pages are all
+ * still there then, and their Todoist tasks must not be closed. So ask about the
+ * database as well.
+ */
+export async function isPageGone(error: unknown): Promise<boolean> {
+  if (!isNotionObjectNotFound(error)) return false;
+  return retrieveTodosDataSource().then(
+    () => true,
+    () => false,
+  );
+}
+
 /** Read these pages from Notion and store the ones that are tasks or categories. */
 export async function syncNotionEntitiesByIds(pageIds: string[]) {
   let todos = 0;
@@ -489,10 +584,9 @@ export async function syncNotionEntitiesByIds(pageIds: string[]) {
       if (database === "todos") todos++;
       if (database === "categories") categories++;
     } catch (e) {
-      // Deleted (or unshared) pages answer "not found". Archive their rows so
-      // the cache stops treating them as live; webhook callers then close the
-      // Todoist mirror like for any removed page.
-      if (isNotionObjectNotFound(e)) gone.push(pageId);
+      // Archive the row, so that the cache stops treating it as live. Webhook callers
+      // then close the Todoist mirror, as for any removed page.
+      if (await isPageGone(e)) gone.push(pageId);
       errors.push(`${pageId}: ${(e as Error).message}`);
     }
   }
@@ -718,6 +812,14 @@ type DataSourceObjectResponse = {
   properties: Record<string, { type?: string; [k: string]: unknown }>;
 };
 
+async function retrieveTodosDataSource(): Promise<DataSourceObjectResponse> {
+  if (!TODOS_DS) throw new Error("NOTION_TODOS_DATA_SOURCE_ID missing");
+  const c = client() as unknown as {
+    dataSources: { retrieve: (args: { data_source_id: string }) => Promise<DataSourceObjectResponse> };
+  };
+  return c.dataSources.retrieve({ data_source_id: TODOS_DS });
+}
+
 function formatNotionDateProp(
   d: Date,
   isDatetime: boolean,
@@ -752,11 +854,7 @@ let _todosTitleKey: string | null = null;
  */
 export async function getTodosTitlePropertyName(): Promise<string> {
   if (_todosTitleKey) return _todosTitleKey;
-  if (!TODOS_DS) throw new Error("NOTION_TODOS_DATA_SOURCE_ID missing");
-  const c = client() as unknown as {
-    dataSources: { retrieve: (args: { data_source_id: string }) => Promise<DataSourceObjectResponse> };
-  };
-  const ds = await c.dataSources.retrieve({ data_source_id: TODOS_DS });
+  const ds = await retrieveTodosDataSource();
   for (const [key, cfg] of Object.entries(ds.properties ?? {})) {
     if (cfg && typeof cfg === "object" && "type" in cfg && cfg.type === "title") {
       _todosTitleKey = key;

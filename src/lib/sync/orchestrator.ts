@@ -39,7 +39,6 @@ import {
 import {
   isDoneButStillRepeating,
   isNewTick,
-  isNotionObjectNotFound,
   isRemovedInNotion,
   isTodoistNotFound,
   mergePairFields,
@@ -48,6 +47,7 @@ import {
   todoistDueChange,
 } from "@/lib/sync/link-sync-rules";
 import {
+  isPageGone,
   markNotionPagesGone,
   syncNotionEntitiesByIds,
   updateNotionTodoFields,
@@ -641,7 +641,7 @@ async function onPair(
     try {
       return await work();
     } catch (e) {
-      const pair = isNotionObjectNotFound(e) && (await loadPair(link));
+      const pair = (await isPageGone(e)) && (await loadPair(link));
       if (!pair) throw e;
       await markNotionPagesGone([link.notionPageId]);
       await logAudit({ source: "orchestrator", op: "notion.page_gone", payload });
@@ -752,7 +752,7 @@ export async function settleDeletedTodoistTask(todoistTaskId: string): Promise<v
         .set({ status: "Done", updatedAt: new Date() })
         .where(eq(schema.notionPages.id, page.id));
     } catch (e) {
-      if (!isNotionObjectNotFound(e)) throw e;
+      if (!(await isPageGone(e))) throw e;
       await markNotionPagesGone([page.id]);
     }
   }

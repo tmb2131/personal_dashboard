@@ -31,13 +31,12 @@ export type LinkAdoptionSummary = {
   errors: { notionPageId: string; todoistTaskId: string; error: string }[];
 };
 
+export function nothingAdopted(): LinkAdoptionSummary {
+  return { candidates: 0, adopted: 0, ambiguous: 0, errors: [] };
+}
+
 export async function adoptExactTitleMatches(): Promise<LinkAdoptionSummary> {
-  const summary: LinkAdoptionSummary = {
-    candidates: 0,
-    adopted: 0,
-    ambiguous: 0,
-    errors: [],
-  };
+  const summary = nothingAdopted();
 
   const [pages, tasks, projects] = await Promise.all([
     unlinkedNotionTasks(),

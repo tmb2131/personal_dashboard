@@ -72,7 +72,7 @@ export type ProjectRefileSummary = {
   errors: { todoistTaskId: string; title: string; error: string }[];
 };
 
-function emptySummary(): ProjectRefileSummary {
+export function nothingRefiled(): ProjectRefileSummary {
   return {
     candidates: 0,
     moved: 0,
@@ -92,7 +92,7 @@ function todoistApi() {
 }
 
 export async function refileInboxTasks(): Promise<ProjectRefileSummary> {
-  const summary = emptySummary();
+  const summary = nothingRefiled();
 
   if (!process.env.TODOIST_TOKEN) {
     summary.error = "TODOIST_TOKEN missing";

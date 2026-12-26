@@ -10,12 +10,15 @@ import {
   installSyncHarness,
   notion,
   notionWebhook,
+  onNextRequest,
   pollTodoist,
   PROJECT_PAGE,
   seed,
   todoist,
+  writesTo,
 } from "@/test/sync-harness";
 import { describe, expect, it } from "vitest";
+import { reconcileAllLinks } from "@/lib/sync/reconcile";
 import { unlinkedNotionTasks, unlinkedTodoistTasks } from "@/lib/sync/unlinked";
 
 installSyncHarness();
@@ -75,6 +78,38 @@ describe("a Todoist task without a Notion page", () => {
     await pollTodoist();
 
     expect((await unlinkedTodoistTasks()).map((task) => task.id)).toEqual(["call"]);
+  });
+});
+
+describe("a reconcile that can read only one of the two apps", () => {
+  // Typed into both apps, and the webhook of one of them got lost. Going by its own
+  // memory, the reconcile would take the task it has heard of for one without a
+  // counterpart.
+  const BOTH = { todoist: "Buy paint", notion: "page-paint" };
+
+  it("makes no second task when Todoist is out of reach", async () => {
+    await seed({ pages: [{ id: BOTH.notion, title: BOTH.todoist }] });
+    todoist.addTask({ id: "paint", content: BOTH.todoist });
+    onNextRequest(/^GET \/api\/v1\/tasks$/, () => new Response("{}", { status: 400 }));
+
+    expect((await reconcileAllLinks()).refresh.todoistError).toBeTruthy();
+    expect(writesTo("todoist")).toEqual([]);
+
+    // The next run links the two.
+    expect((await reconcileAllLinks()).adopted.adopted).toBe(1);
+    expect([...todoist.tasks.values()].map((task) => task.content)).toEqual([BOTH.todoist]);
+  });
+
+  it("makes no second page when Notion is out of reach", async () => {
+    await seed({ tasks: [{ id: "paint", content: BOTH.todoist }] });
+    notion.addPage({ id: BOTH.notion, title: BOTH.todoist, parent: PROJECT_PAGE });
+    onNextRequest(/^POST .*\/query$/, () => new Response("{}", { status: 400 }));
+
+    expect((await reconcileAllLinks()).refresh.notionError).toBeTruthy();
+    expect(writesTo("notion")).toEqual([]);
+
+    expect((await reconcileAllLinks()).adopted.adopted).toBe(1);
+    expect(notion.pageTitled(BOTH.todoist).id).toBe(BOTH.notion);
   });
 });
 

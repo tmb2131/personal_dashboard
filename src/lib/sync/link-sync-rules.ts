@@ -196,8 +196,8 @@ export function shouldCloseTodoistForRemovedPage(task: {
 }
 
 /**
- * The Notion API's answer for a page that was deleted, or is no longer shared
- * with the integration. Either way the page is gone as far as the sync can tell.
+ * The Notion API's answer for something that was deleted, or is not shared with the
+ * integration. `isPageGone` tells a page that has gone from a database that has.
  */
 export function isNotionObjectNotFound(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "object_not_found";

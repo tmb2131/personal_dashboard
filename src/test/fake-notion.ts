@@ -58,6 +58,12 @@ const text = (content: string | undefined): RichText[] =>
 
 const select = (name: string | null | undefined) => (name ? { name } : null);
 
+/** What there is to choose from, before anybody changes it. */
+const defaultOptions = (): Record<string, { type: "status" | "select"; names: string[] }> => ({
+  Status: { type: "status", names: ["Not started", "In progress", "Done"] },
+  Priority: { type: "select", names: ["Low", "Medium", "High"] },
+});
+
 function dateValue(value: { start: string; end?: string | null } | null | undefined): DateValue | null {
   if (!value) return null;
   // Notion hands times back with an offset, never with a trailing Z.
@@ -97,10 +103,18 @@ function stored(properties: Record<string, unknown>): Record<string, Property> {
 
 export class FakeNotion {
   pages = new Map<string, FakePage>();
+  /**
+   * Whether the integration may see the databases. Moving one elsewhere in Notion can
+   * end that. Notion then says "not found" about all of it, as if it had been deleted.
+   */
+  connected = true;
+  private options = defaultOptions();
   private sequence = 0;
 
   reset() {
     this.pages.clear();
+    this.connected = true;
+    this.options = defaultOptions();
     this.sequence = 0;
   }
 
@@ -179,14 +193,41 @@ export class FakeNotion {
     page.last_edited_time = nowToTheMinute();
   }
 
+  /** Give an option another name. Every page that has it shows the new one. */
+  renameOption(property: string, from: string, to: string) {
+    const { type, names } = this.options[property];
+    names.splice(names.indexOf(from), 1, to);
+    for (const { properties } of this.pages.values()) {
+      const chosen = properties[property]?.[type] as { name: string } | null | undefined;
+      if (chosen?.name === from) chosen.name = to;
+    }
+  }
+
+  /** Give a column another name. The pages have their values under that one then. */
+  renameColumn(from: string, to: string) {
+    for (const page of this.pages.values()) {
+      const { [from]: column, ...others } = page.properties;
+      page.properties = column ? { ...others, [to]: column } : others;
+    }
+  }
+
   handle({ method, path, body }: ApiRequest): Response {
+    if (!this.connected) return failure(404, "object_not_found", `Could not find ${path}.`);
     const [resource, id, action] = path.replace(/^\/v1\//, "").split("/");
     if (resource === "data_sources" && action === "query") return this.query(id, body);
     if (resource === "data_sources") {
       return reply(200, {
         object: "data_source",
         id,
-        properties: { "Task name": { id: "title", type: "title", title: {} } },
+        properties: {
+          "Task name": { id: "title", type: "title", title: {} },
+          ...Object.fromEntries(
+            Object.entries(this.options).map(([property, { type, names }]) => [
+              property,
+              { type, [type]: { options: names.map((name) => ({ name })) } },
+            ]),
+          ),
+        },
       });
     }
     if (resource !== "pages") {

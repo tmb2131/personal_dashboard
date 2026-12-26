@@ -25,19 +25,28 @@
  * All five read the cached copies in Postgres, so the run starts by refreshing
  * that cache from both APIs. Without it "everything matches" would only ever
  * mean "everything matched whenever the last webhook landed".
+ *
+ * If one of the two can't be read, only the drift scan runs. A task without a
+ * counterpart may then just be one whose counterpart this run can't see.
  */
 
 import { eq, inArray, isNull, lt, or } from "drizzle-orm";
 import { db, notionPageColumns, schema, todoistTaskColumns } from "@/lib/db";
 import { logAudit } from "@/lib/sync/audit";
 import { mapBoundedConcurrent } from "@/lib/sync/concurrency";
-import { adoptExactTitleMatches, type LinkAdoptionSummary } from "@/lib/sync/link-adoption";
+import {
+  adoptExactTitleMatches,
+  nothingAdopted,
+  type LinkAdoptionSummary,
+} from "@/lib/sync/link-adoption";
 import {
   createMissingTodoistMirrors,
+  nothingMirrored,
   type MirrorBackfillSummary,
 } from "@/lib/sync/mirror-backfill";
 import {
   createMissingNotionMirrors,
+  nothingMirroredToNotion,
   type NotionBackfillSummary,
 } from "@/lib/sync/notion-backfill";
 import { syncNotion } from "@/lib/sync/notion";
@@ -48,7 +57,11 @@ import {
   mirrorTodoistFromNotion,
   recordInStep,
 } from "@/lib/sync/orchestrator";
-import { refileInboxTasks, type ProjectRefileSummary } from "@/lib/sync/project-refile";
+import {
+  nothingRefiled,
+  refileInboxTasks,
+  type ProjectRefileSummary,
+} from "@/lib/sync/project-refile";
 import { syncTodoist } from "@/lib/sync/todoist";
 import { reconcileTodoistSyncResult } from "@/lib/sync/todoist-reconcile";
 import type { NotionPage, TodoistTask } from "@/lib/sync/mappings";
@@ -62,6 +75,8 @@ export type RefreshSummary = {
   /** Todoist-side changes the pull observed and mirrored into Notion. */
   mirroredFromTodoist: number;
 };
+
+const sawBothSides = (refresh: RefreshSummary) => !refresh.notionError && !refresh.todoistError;
 
 export type ReconcileSummary = {
   scanned: number;
@@ -118,8 +133,7 @@ export async function runReconcile(): Promise<ReconcileSummary | null> {
   let complete = false;
   try {
     const summary = await reconcileAllLinks();
-    // An app that could not be read has not been compared with the other one.
-    complete = !summary.refresh.notionError && !summary.refresh.todoistError;
+    complete = sawBothSides(summary.refresh);
     return summary;
   } finally {
     await db
@@ -132,11 +146,12 @@ export async function runReconcile(): Promise<ReconcileSummary | null> {
 /** The five passes. Go through `runReconcile` to start them. */
 export async function reconcileAllLinks(): Promise<ReconcileSummary> {
   const refresh = await refreshBothSources();
+  const sawBoth = sawBothSides(refresh);
 
   // Adoption first: it links and merges pairs that already exist in both apps,
   // so that neither create pass duplicates them. A merge that failed is tried
   // once more by the drift scan.
-  const adopted = await adoptExactTitleMatches();
+  const adopted = sawBoth ? await adoptExactTitleMatches() : nothingAdopted();
 
   // Then drift: repairing pairs that already exist shouldn't have to share the
   // function's time budget with task creation.
@@ -146,11 +161,11 @@ export async function reconcileAllLinks(): Promise<ReconcileSummary> {
     ...drift,
     refresh,
     adopted,
-    backfill: await createMissingTodoistMirrors(),
-    notionBackfill: await createMissingNotionMirrors(),
+    backfill: sawBoth ? await createMissingTodoistMirrors() : nothingMirrored(),
+    notionBackfill: sawBoth ? await createMissingNotionMirrors() : nothingMirroredToNotion(),
     // Last, and the order is the point: it reads `task_links`, so it should see
     // the links adoption and both create passes have just written.
-    refiled: await refileInboxTasks(),
+    refiled: sawBoth ? await refileInboxTasks() : nothingRefiled(),
   };
 
   await logAudit({
@@ -165,11 +180,11 @@ export async function reconcileAllLinks(): Promise<ReconcileSummary> {
 /**
  * Pull both sources into the cache before comparing them.
  *
- * A failure on one side is reported, not thrown: reconciling against a cache
- * that is a few minutes stale still repairs plenty, and refusing to run at all
- * because Notion returned a 502 would make the button useless exactly when
- * something is already wrong. The mirroring passes hit the live APIs anyway, so
- * a write against a stale row still fails loudly rather than silently landing.
+ * A failure on one side is reported, not thrown: comparing linked pairs against
+ * a cache that is a few minutes stale still repairs plenty, and refusing to run
+ * at all because Notion returned a 502 would make the button useless exactly when
+ * something is already wrong. Mirroring hits the live APIs anyway, so a write
+ * against a stale row still fails loudly rather than silently landing.
  *
  * The Todoist result has to be handed to `reconcileTodoistSyncResult`, the same
  * way `/api/sync/run` does, and it is not optional here. `syncTodoist` reports

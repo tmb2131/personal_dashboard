@@ -10,6 +10,7 @@ import {
   cachedTask,
   day,
   dueOn,
+  forgetWrites,
   installSyncHarness,
   minutesPass,
   notion,
@@ -27,6 +28,7 @@ import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { db, schema } from "@/lib/db";
 import { syncNotion } from "@/lib/sync/notion";
+import { reconcileNotionSyncResult } from "@/lib/sync/notion-reconcile";
 import { reconcileAllLinks } from "@/lib/sync/reconcile";
 import { getTodoistProjectIdByName, syncTodoist } from "@/lib/sync/todoist";
 import type { FakeDue } from "@/test/fake-todoist";
@@ -98,6 +100,95 @@ describe("a Notion option the app does not know", () => {
 
     expect(notion.page(PAINT).status).toBe("Done");
   });
+});
+
+describe("an option that is renamed in Notion", () => {
+  // The pages are what they were. But the app goes by the names, and a finished task
+  // whose status it can't read looks like one that was opened again.
+  async function seedOneOpenOneDone() {
+    await seed({
+      tasks: [
+        { id: "paint", content: "Buy paint", priority: 4 },
+        { id: "sand", content: "Sand the floor", priority: 4 },
+        { id: "other", content: "Something else" },
+      ],
+      pages: [
+        { id: PAINT, title: "Buy paint", priority: "High" },
+        { id: "page-sand-floor", title: "Sand the floor", priority: "High" },
+      ],
+      links: [
+        [PAINT, "paint"],
+        ["page-sand-floor", "sand"],
+      ],
+    });
+    todoist.complete("sand");
+    await pollTodoist();
+    minutesPass();
+    forgetWrites();
+  }
+
+  async function syncAnHourLater() {
+    minutesPass(60);
+    await reconcileNotionSyncResult(await syncNotion(), "test");
+    expect(writesTo("todoist")).toEqual([]);
+    await reconcileAllLinks();
+  }
+
+  it("does not open finished tasks again", async () => {
+    await seedOneOpenOneDone();
+    notion.renameOption("Status", "Done", "Complete");
+    await syncAnHourLater();
+
+    expect(todoist.task("sand").checked).toBe(true);
+    expect((await cachedPage("page-sand-floor")).status).toBe("Done");
+  });
+
+  it("does not take the priority away in Todoist", async () => {
+    await seedOneOpenOneDone();
+    notion.renameOption("Priority", "High", "Urgent");
+    await syncAnHourLater();
+
+    expect(todoist.task("paint").priority).toBe(4);
+    expect((await cachedPage(PAINT)).priority).toBe("High");
+  });
+
+  it("makes no difference to a webhook about something else either", async () => {
+    await seedOneOpenOneDone();
+    notion.renameOption("Status", "Done", "Complete");
+    notion.edit("page-sand-floor", { "Task name": { title: [{ text: { content: "Sand it" } }] } });
+    await notionWebhook("page-sand-floor");
+
+    expect(todoist.task("sand").checked).toBe(true);
+    expect(await cachedPage("page-sand-floor")).toMatchObject({ title: "Sand it", status: "Done" });
+  });
+
+  it("is not what happened when one finished page gets a status of its own", async () => {
+    await seedOneOpenOneDone();
+    notion.edit("page-sand-floor", statusOf("Blocked"));
+    await notionWebhook("page-sand-floor");
+
+    expect(todoist.task("sand").checked).toBe(false);
+    expect((await cachedPage("page-sand-floor")).status).toBeNull();
+  });
+});
+
+describe("a column that is renamed in Notion", () => {
+  it.each(["Status", "Date", "Priority", "Parent task"])(
+    "stops the sync when it is %s, so that nothing is cleared in Todoist",
+    async (column) => {
+      await seedPaint();
+      const before = await cachedPage(PAINT);
+      notion.renameColumn(column, `${column} (old)`);
+      minutesPass(60);
+
+      await expect(syncNotion()).rejects.toThrow(`"${column}"`);
+      await notionWebhook(PAINT, { allowErrors: true });
+      await reconcileAllLinks();
+
+      expect(writesTo("todoist")).toEqual([]);
+      expect(await cachedPage(PAINT)).toEqual(before);
+    },
+  );
 });
 
 describe("pages that are not in the two databases", () => {
@@ -282,6 +373,54 @@ describe("a tick whose task cannot be read back", () => {
 
     await pollTodoist();
     expect(notion.page(PAINT)).toMatchObject({ status: "Not started", date: { start: day(4) } });
+  });
+});
+
+describe("a database that is no longer connected to the app", () => {
+  // Notion says "not found" about each of its pages, as it does about a deleted one.
+  // Taken at its word, it had the app complete every task that was touched in Todoist.
+  async function disconnected() {
+    await seedPaint();
+    notion.connected = false;
+  }
+
+  async function connectedAgain() {
+    notion.connected = true;
+    minutesPass(1);
+    await syncNotion();
+    await pollTodoist();
+    await reconcileAllLinks();
+  }
+
+  it("does not cost a task that is edited in Todoist", async () => {
+    await disconnected();
+    todoist.edit("paint", { content: "Buy white paint" });
+    await todoistWebhook("item:updated", "paint", { allowErrors: true });
+    await reconcileAllLinks();
+
+    expect(todoist.task("paint")).toMatchObject({ checked: false, content: "Buy white paint" });
+    expect((await cachedPage(PAINT)).archived).toBe(false);
+
+    await connectedAgain();
+    expect(notion.page(PAINT)).toMatchObject({ title: "Buy white paint", status: "Not started" });
+  });
+
+  it("does not hide a page that a webhook is about", async () => {
+    await disconnected();
+    await notionWebhook(PAINT, { allowErrors: true });
+
+    expect((await cachedPage(PAINT)).archived).toBe(false);
+    expect(todoist.task("paint").checked).toBe(false);
+  });
+
+  it("still gets to hear about a task that was deleted in Todoist", async () => {
+    await disconnected();
+    todoist.edit("paint", { is_deleted: true });
+    await todoistWebhook("item:deleted", "paint", { allowErrors: true });
+
+    await connectedAgain();
+    expect(notion.page(PAINT).status).toBe("Done");
+    expect([...todoist.tasks.values()].filter((task) => task.content === "Buy paint")).toHaveLength(1);
   });
 });
 

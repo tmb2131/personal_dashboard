@@ -66,7 +66,7 @@ export type NotionBackfillSummary = {
   errors: { todoistTaskId: string; title: string; error: string }[];
 };
 
-function emptySummary(): NotionBackfillSummary {
+export function nothingMirroredToNotion(): NotionBackfillSummary {
   return {
     candidates: 0,
     created: 0,
@@ -79,7 +79,7 @@ function emptySummary(): NotionBackfillSummary {
 }
 
 export async function createMissingNotionMirrors(): Promise<NotionBackfillSummary> {
-  const summary = emptySummary();
+  const summary = nothingMirroredToNotion();
 
   if (!process.env.NOTION_TOKEN) {
     summary.error = "NOTION_TOKEN missing";

@@ -86,6 +86,7 @@
       // The main process swaps this page back in if the retry also fails, so a
       // plain interval is enough to recover once the network returns.
       setInterval(go, 15000);
+      window.addEventListener("online", go);
     </script>
   </body>
 </html>

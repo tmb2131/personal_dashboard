@@ -117,7 +117,7 @@ export function TaskTimeChip({
         onClick={() => setEditing(true)}
         disabled={pending}
         title="Change due time"
-        className="tap-area tabular-nums hover:text-fg disabled:opacity-50"
+        className="tap-area text-right tabular-nums hover:text-fg disabled:opacity-50 pointer-coarse:min-w-6"
       >
         {label}
       </button>

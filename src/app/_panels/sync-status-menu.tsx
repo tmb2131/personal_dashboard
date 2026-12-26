@@ -46,11 +46,6 @@ export function SyncStatusMenu() {
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-label={
-          failed.length > 0 || stale.length > 0
-            ? `Sync status: ${summary}`
-            : `Sync status: all fine, last synced ${summary}`
-        }
         className={cn(
           "tap-area inline-flex items-center gap-1.5 rounded-sm text-[11px] whitespace-nowrap tabular-nums text-fg-muted transition-colors duration-200 ease-out hover:text-fg motion-reduce:duration-0",
           failed.length > 0 && "text-danger",
@@ -59,6 +54,9 @@ export function SyncStatusMenu() {
         <span
           className={cn("h-1.5 w-1.5 rounded-full", dot, inFlight && "motion-safe:animate-pulse")}
         />
+        <span className="sr-only">
+          Sync status: {failed.length === 0 && stale.length === 0 && "all fine, last synced "}
+        </span>
         <span className="sm:hidden">{short}</span>
         <span className="hidden sm:inline">{summary}</span>
       </button>

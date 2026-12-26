@@ -4,6 +4,7 @@
  * Foreground ramp is tuned so every step clears WCAG AA (4.5:1) against its own
  * background — much of the UI renders these at 10-12px, where the old lighter
  * greys sat near 2.3:1. Light mode: fg 13.3:1, fg-muted 6.5:1, fg-subtle 4.9:1.
+ * The accent is for dots, rings and outlines. As text it is accent-fg.
  */
 :root {
   --bg: #f5f1e8;
@@ -14,6 +15,7 @@
   --border: #e6dfcf;
   --border-strong: #d4ccb8;
   --accent: #5b6cff;
+  --accent-fg: #4454e4;
   --accent-soft: #e7e9ff;
   --done: #16a34a;
   --danger: #b42318;
@@ -43,6 +45,7 @@
     --border: #332f28;
     --border-strong: #4a463d;
     --accent: #8a99ff;
+    --accent-fg: #8a99ff;
     --accent-soft: #1e1f3a;
     --done: #4ade80;
     --danger: #f87171;
@@ -62,6 +65,7 @@
   --border: #332f28;
   --border-strong: #4a463d;
   --accent: #8a99ff;
+  --accent-fg: #8a99ff;
   --accent-soft: #1e1f3a;
   --done: #4ade80;
   --danger: #f87171;
@@ -80,6 +84,7 @@
   --border: #e6dfcf;
   --border-strong: #d4ccb8;
   --accent: #5b6cff;
+  --accent-fg: #4454e4;
   --accent-soft: #e7e9ff;
   --done: #16a34a;
   --danger: #b42318;
@@ -98,6 +103,7 @@
   --color-border: var(--border);
   --color-border-strong: var(--border-strong);
   --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
   --color-accent-soft: var(--accent-soft);
   --color-done: var(--done);
   --color-danger: var(--danger);

@@ -175,7 +175,7 @@ function EventRow({ event, dayStart }: { event: DayEvent; dayStart: Date }) {
         >
           {summary}
           {event.meetingUrl && (
-            <span className="ml-1 text-[10px] text-accent">
+            <span className="ml-1 text-[10px] text-accent-fg">
               ↗<span className="sr-only"> (join the call)</span>
             </span>
           )}

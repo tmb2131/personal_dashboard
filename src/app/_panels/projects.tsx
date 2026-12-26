@@ -124,7 +124,7 @@ export function ProjectRow({
                   )
                 }
                 className={cn(
-                  status.value === "In progress" && "bg-accent-soft text-accent",
+                  status.value === "In progress" && "bg-accent-soft text-accent-fg",
                   status.value === "Done" && "text-fg-muted line-through",
                 )}
               />

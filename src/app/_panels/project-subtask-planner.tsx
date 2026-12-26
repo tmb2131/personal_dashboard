@@ -63,7 +63,13 @@ export function ProjectSubtaskPlanner({ project }: { project: Project }) {
       {open.length > 0 && (
         <ul className="-mx-3">
           {open.map((t) => (
-            <TaskRow key={t.key} t={t} showDay about="description" className="px-3 py-1.5" />
+            <TaskRow
+              key={t.key}
+              t={t}
+              showDay
+              about="description"
+              className="px-3 py-1.5 pointer-coarse:py-2"
+            />
           ))}
         </ul>
       )}

@@ -179,7 +179,7 @@ function TripTitle({
           aria-expanded={expanded}
           title={expanded ? "Hide sub-tasks" : "Show sub-tasks"}
           className={cn(
-            "min-w-0 flex-1 text-left text-[14px] leading-[21px] font-medium break-words transition-colors duration-200 ease-out hover:text-fg-muted motion-reduce:duration-0",
+            "tap-area min-w-0 flex-1 text-left text-[14px] leading-[21px] font-medium break-words transition-colors duration-200 ease-out hover:text-fg-muted motion-reduce:duration-0",
             pending && "opacity-60",
           )}
         >
@@ -352,7 +352,8 @@ function TripDatesEditor({ trip }: { trip: Project }) {
         type="button"
         onClick={open}
         title="Change the dates"
-        className="tap-area block text-left text-[12px] text-fg-muted tabular-nums transition-colors duration-200 ease-out hover:text-fg motion-reduce:duration-0"
+        // The name and the pill are close. For a finger it takes half of both gaps.
+        className="tap-area block text-left text-[12px] text-fg-muted tabular-nums pointer-coarse:-mt-0.5 pointer-coarse:mb-0.5 pointer-coarse:py-0.5 transition-colors duration-200 ease-out hover:text-fg motion-reduce:duration-0"
       >
         {tripDatesLabel(trip, now) ?? <span className="text-fg-subtle">+ Add dates</span>}
       </button>

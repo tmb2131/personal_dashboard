@@ -1,7 +1,9 @@
 /** The looks that the small forms of the dashboard share. */
 
+// On layer 2 for a finger, because the buttons around it reach further than they look:
+// see `tap-area` in globals.css.
 export const FIELD =
-  "rounded border border-border bg-bg text-fg placeholder:text-fg-subtle disabled:opacity-50";
+  "rounded border border-border bg-bg text-fg placeholder:text-fg-subtle disabled:opacity-50 pointer-coarse:relative pointer-coarse:z-2";
 
 export const BUTTON =
   "tap-area rounded border border-border bg-bg px-2 py-1 text-[11px] text-fg-muted transition-colors hover:text-fg disabled:opacity-50";

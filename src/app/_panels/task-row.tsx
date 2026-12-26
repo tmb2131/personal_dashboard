@@ -109,7 +109,7 @@ export function TaskRow({
               aria-expanded={expanded}
               title={expanded ? "Hide details" : "Show and edit details"}
               className={cn(
-                "min-w-0 flex-1 text-left text-[13.5px] leading-[20px] break-words outline-none transition-colors duration-200 ease-out hover:text-fg-muted motion-reduce:duration-0",
+                "tap-area min-w-0 flex-1 text-left text-[13.5px] leading-[20px] break-words outline-none transition-colors duration-200 ease-out hover:text-fg-muted motion-reduce:duration-0",
                 done && "text-fg-subtle line-through",
               )}
             >

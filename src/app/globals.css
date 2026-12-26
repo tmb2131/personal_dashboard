@@ -152,13 +152,25 @@ body {
  * Takes a touch a little outside a small control, which keeps its size. Only for
  * fingers: a mouse hits what it points at. Sideways it reaches less far, because
  * that is where the neighbours are.
+ *
+ * Where controls stand close together, what is seen wins and the margins share the
+ * rest. Otherwise the lower half of a time belongs to the button that moves the task
+ * by a week. So `::before` holds the control's own box on layer 2, and the margin,
+ * `::after`, is below that. The margins of a tick and of a PillSelect are in between.
  */
 @utility tap-area {
   @media (pointer: coarse) {
     position: relative;
+    &::before,
     &::after {
       content: "";
       position: absolute;
+    }
+    &::before {
+      inset: 0;
+      z-index: 2;
+    }
+    &::after {
       inset: -0.625rem -0.25rem;
     }
   }

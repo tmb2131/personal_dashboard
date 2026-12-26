@@ -39,7 +39,8 @@ export function PillSelect<T extends string>({
         }}
         disabled={disabled}
         aria-label={label}
-        className="absolute inset-0 cursor-pointer opacity-0 pointer-coarse:-inset-y-3"
+        // Larger for a finger, but below the names and dates around it: see `tap-area`.
+        className="absolute inset-0 z-1 cursor-pointer opacity-0 pointer-coarse:-inset-y-2.5"
       >
         {options.map((option) => (
           <option key={option.value} value={option.value}>

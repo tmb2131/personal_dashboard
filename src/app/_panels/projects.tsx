@@ -100,7 +100,7 @@ export function ProjectRow({
               onClick={toggle}
               aria-expanded={expanded}
               title={expanded ? "Hide sub-tasks" : "Show sub-tasks"}
-              className="max-w-full min-w-0 text-left text-[13.5px] leading-[22px] font-medium break-words transition-colors duration-200 ease-out hover:text-fg-muted motion-reduce:duration-0"
+              className="tap-area max-w-full min-w-0 text-left text-[13.5px] leading-[22px] font-medium break-words transition-colors duration-200 ease-out hover:text-fg-muted motion-reduce:duration-0"
             >
               <span className="line-clamp-2">{p.title}</span>
             </button>

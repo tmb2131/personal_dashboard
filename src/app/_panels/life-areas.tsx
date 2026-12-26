@@ -41,9 +41,9 @@ export function LifeAreas({ areas }: { areas: Project[] }) {
                       target="_blank"
                       rel="noreferrer"
                       title={`Open ${a.title} in Notion`}
-                      className="line-clamp-2 text-[14px] leading-[20px] font-medium break-words underline-offset-2 hover:underline"
+                      className="tap-area block text-[14px] leading-[20px] font-medium break-words underline-offset-2 hover:underline"
                     >
-                      {a.title}
+                      <span className="line-clamp-2">{a.title}</span>
                     </a>
                     {motto && (
                       <p

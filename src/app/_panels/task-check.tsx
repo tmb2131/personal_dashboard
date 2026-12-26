@@ -35,8 +35,10 @@ export function TaskCheck({
       title={priority ? `${priority} priority` : undefined}
       className={cn(
         "relative flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border transition",
-        // Keep the dense visual size but expand the tap area to ~42px.
-        "before:absolute before:-inset-3 before:content-['']",
+        // Small to look at, but easy to hit. For a mouse the margin ends where the
+        // title begins. For a finger it is wider, and gives way to what is seen like a
+        // `tap-area`, but not to the margins of others.
+        "before:absolute before:-inset-2 before:content-[''] pointer-coarse:before:-inset-3 pointer-coarse:before:z-1",
         done
           ? "border-fg bg-fg text-bg"
           : priority

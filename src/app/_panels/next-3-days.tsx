@@ -112,7 +112,7 @@ function DayCard({ bucket, events }: DayGroupedEvents) {
             target="_blank"
             rel="noreferrer"
             title="Open this day in Google Calendar"
-            className="underline-offset-2 hover:underline"
+            className="tap-area underline-offset-2 hover:underline"
           >
             {bucket.label}
           </a>

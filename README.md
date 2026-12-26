@@ -27,7 +27,7 @@ One calm page that brings together Notion (projects, tasks, travel, life areas),
   Passes 3 and 4 are the only automatic *creates*, apart from the Notion webhook, which does pass 3 for the page it is about. Every other path is link-aware and skips a task with no link yet. Both are capped per run and hold back a task whose title the other side already carries; the toast says how many are left and how many were held back. Pass 5 is capped per run too, and reports what it could not place.
 - **M3 — Orchestrator:** link-aware mirroring (`lib/sync/orchestrator.ts`), `audit_log`, ticks on repeating tasks that move both sides to the next date.
 - **M4 — Writes:** dashboard task checkbox calls Notion + Todoist APIs and updates `task_links` / local cache (`applyDashboardToggle`).
-- **M6:** webhook payload size limits + structured `audit_log`; installable PWA manifest (`src/app/manifest.ts` + `public/icon.svg`); backups documented below.
+- **M6:** webhook payload size limits + structured `audit_log`; installable PWA manifest (`src/app/manifest.ts` + `src/app/icon.svg`, and `apple-icon.png` for iPhones, which don't take an SVG); backups documented below.
 
 ## How linked tasks behave
 

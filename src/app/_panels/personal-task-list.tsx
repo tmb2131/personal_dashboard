@@ -78,13 +78,16 @@ const isPersonalFolder = (name: string | null) => name?.trim().toLowerCase() ===
 
 function TasksByDay({ tasks }: { tasks: Subtask[] }) {
   const now = useNow();
-  // They come sorted by date, so each day is one stretch of the list.
-  const days = Map.groupBy(tasks, (t) => t.date?.toDateString());
+  const dayOf = (t: Subtask) => t.date?.toDateString() ?? "";
+  // They come sorted by date, and so do the days. Not with `Map.groupBy`: iPhones
+  // only have that since iOS 17.4, and on an older one the whole page would fail.
+  const days = [...new Set(tasks.map(dayOf))];
 
-  return [...days].map(([key, list]) => {
-    const date = list[0].date;
+  return days.map((day) => {
+    const list = tasks.filter((t) => dayOf(t) === day);
+    const { date } = list[0];
     return (
-      <div key={key}>
+      <div key={day}>
         {date && (
           <GroupHeading>
             {formatRelativeDay(date, now)}{" "}

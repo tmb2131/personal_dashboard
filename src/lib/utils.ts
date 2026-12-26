@@ -104,7 +104,7 @@ export function daysBetween(a: Date, b: Date): number {
 /**
  * Returns true when the user is actively typing into a form field
  * (inputs, textareas, native selects, or any contenteditable host). Use this to
- * suppress global keyboard shortcuts (e.g. ⌃⌘N, ⌃⌘D) from firing while the
+ * suppress global keyboard shortcuts (e.g. ⇧N, ⇧D) from firing while the
  * caret is in a form field.
  *
  * Checks both the event target and `document.activeElement` because key events

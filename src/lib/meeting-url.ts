@@ -43,17 +43,6 @@ function pickFromRaw(raw: unknown): string | null {
   return null;
 }
 
-export type MeetingUrlSource = {
-  raw?: unknown;
-  location?: string | null;
-  htmlLink?: string | null;
-};
-
-export function extractMeetingUrl(event: MeetingUrlSource): string | null {
+export function extractMeetingUrl(event: { raw: unknown; location: string | null }): string | null {
   return pickFromRaw(event.raw) ?? pickFromString(event.location);
-}
-
-export function extractCalendarHtmlLink(event: { htmlLink?: string | null }): string | null {
-  const v = event.htmlLink?.trim();
-  return v ? v : null;
 }

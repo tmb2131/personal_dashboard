@@ -69,13 +69,17 @@ async function fetchAllTasks(): Promise<TodoistTask[]> {
   return readAll((args) => api().getTasks(args));
 }
 
-/** The project with this name, give or take spaces around it and capitals. */
+/**
+ * The project with this name, give or take spaces around it and capitals. A hyphen
+ * counts as a space, because that is how a name is typed after an @.
+ */
 export function findTodoistProject<P extends { name: string }>(
   projects: P[],
   name: string,
 ): P | undefined {
-  const want = name.trim().toLowerCase();
-  return projects.find((p) => p.name.trim().toLowerCase() === want);
+  const plain = (s: string) => s.trim().toLowerCase().replace(/[\s-]+/g, " ");
+  const want = plain(name);
+  return projects.find((p) => plain(p.name) === want);
 }
 
 function inboxOf(projects: TodoistProject[]): TodoistProject {

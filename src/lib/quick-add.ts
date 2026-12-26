@@ -30,7 +30,8 @@ export function extractProject(s: string): { text: string; projectName: string |
     const text = s.replace(bracket[0], "").trim();
     return { text, projectName: projectName || null };
   }
-  const m = s.match(/(^|\s)@([\w-]+)/);
+  // One word, in any alphabet. A hyphen stands for a space.
+  const m = s.match(/(^|\s)@([\p{L}\p{M}\p{N}_/-]+)/u);
   if (!m) return { text: s.trim(), projectName: null };
   const projectName = m[2].replace(/-/g, " ").trim();
   const text = s.replace(m[0], "").trim();

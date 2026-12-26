@@ -22,6 +22,14 @@ describe("quick add parser", () => {
     });
   });
 
+  it.each([
+    ["Book a table @Café", "Book a table", "Café"],
+    ["Buy tickets @Travel/Events today", "Buy tickets today", "Travel/Events"],
+    ["Ask @Work, then call back", "Ask, then call back", "Work"],
+  ])("takes all of the name in %j, and only that", (typed, text, projectName) => {
+    expect(extractProject(typed)).toEqual({ text, projectName });
+  });
+
   it("returns trimmed text when no mention is present", () => {
     expect(extractProject("  Plan weekend  ")).toEqual({
       text: "Plan weekend",

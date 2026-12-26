@@ -141,6 +141,16 @@ describe("quick add", () => {
     await quickAddAction("Buy soil @Garden");
     expect(todoist.taskNamed("Buy soil").project_id).toBe("todoist-garden");
   });
+
+  it("finds a project whose name has a hyphen, typed with a hyphen for each space", async () => {
+    await seed({});
+    todoist.addProject("todoist-follow-up", "Follow-up calls");
+    expect(await quickAddAction("Ring the bank @follow-up-calls")).toEqual({
+      ok: true,
+      summary: "Added to Follow-up calls",
+    });
+    expect(todoist.taskNamed("Ring the bank").project_id).toBe("todoist-follow-up");
+  });
 });
 
 describe("editing a task's text", () => {
